@@ -267,36 +267,6 @@ class TestVizV3(unittest.TestCase):
             ver = subprocess.run([sys.executable, "-B", str(out / "verify_data_viz.py"), "--output-dir", str(out), "--input-dir", str(inp)], capture_output=True, text=True)
             self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
 
-    def test_v33_numeric_group_order_equiv_and_stdout_fix_cue(self) -> None:
-        sys.path.insert(0, str(SKILL_DIR / "scripts"))
-        import viz_engine as ve  # type: ignore
-
-        rows = [{"cls": "1.0", "val": 10.0 + i} for i in range(4)] + [{"cls": "2.0", "val": 20.0 + i} for i in range(4)]
-        with tempfile.TemporaryDirectory() as td:
-            out = Path(td)
-            r_eq = ve._render_chart(
-                {"chart_type": "bar_with_error", "basename": "num_eq", "x_col": "cls", "y_col": "val", "group_order": ["2", "1"], "error_bar_definition": "sd"},
-                rows, out,
-            )
-            self.assertTrue(r_eq["exported"], r_eq)
-            self.assertEqual([d["group"] for d in r_eq["plot_data"]], ["2.0", "1.0"])
-
-            # Non-blocking build prints actionable [FIX] cues on stdout when caption is missing
-            inp, work, out2 = out / "in", out / "work", out / "out2"
-            inp.mkdir()
-            (inp / "d.csv").write_text("cls,val\n1,10\n1,12\n2,20\n2,22\n", encoding="utf-8")
-            (inp / "case.json").write_text(json.dumps({"case_id": "V33_FIX"}), encoding="utf-8")
-            subprocess.run([sys.executable, "-B", str(ENGINE), "init", "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--output", str(out2)], check=True, capture_output=True)
-            sp = work / "spec.json"
-            sp.write_text(json.dumps({
-                "case_id": "V33_FIX",
-                "charts": [{"chart_id": "c1", "basename": "f1", "chart_type": "bar_with_error", "source_rel": "d.csv", "x_col": "cls", "y_col": "val", "reported_n": 4, "error_bar_definition": "sd", "title": "T", "x_label": "X", "y_label": "Y", "figure_caption": ""}],
-            }), encoding="utf-8")
-            rb = subprocess.run([sys.executable, "-B", str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out2)], capture_output=True, text=True)
-            self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
-            self.assertIn("BUILD NEEDS_FIX", rb.stdout)
-            self.assertIn("[FIX]:", rb.stdout)
-
 
 if __name__ == "__main__":
     unittest.main()

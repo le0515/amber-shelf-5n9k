@@ -287,11 +287,21 @@ def add_table(slide, area, root, cfg, accent_rgb=(0x1E, 0x3A, 0x5F)):
         f = source(root, cfg["source_rel"])
         with f.open(encoding="utf-8-sig", newline="") as fh:
             reader = csv.DictReader(fh, delimiter="\t" if f.suffix.lower() == ".tsv" else ",")
-            cols = cfg.get("columns") or list(reader.fieldnames or [])
+            fields = reader.fieldnames or []
+            if len(set(fields)) != len(fields):
+                raise ValueError("ambiguous table headers")
+            cols = cfg.get("columns") or fields
+            if not isinstance(cols, list) or any(c not in fields for c in cols):
+                raise ValueError("invalid table columns")
             max_rows = int(cfg.get("max_rows", 8))
-            raw_rows = list(reader)[:max_rows]
+            if max_rows < 1:
+                raise ValueError("table max_rows must be positive")
+            from itertools import islice
+            raw_rows = list(islice(reader, max_rows))
+            if any(None in row or None in row.values() for row in raw_rows):
+                raise ValueError("table row width mismatch")
             headers = [strip_md_bold(str(c)) for c in cols]
-            rows = [[strip_md_bold(str(r.get(c, "")).strip()) for c in cols] for r in raw_rows]
+            rows = [[strip_md_bold(r[c].strip()) for c in cols] for r in raw_rows]
     else:
         headers = [strip_md_bold(str(h)) for h in (cfg.get("headers") or cfg.get("columns") or [])]
         rows = [[strip_md_bold(str(c)) for c in row] for row in (cfg.get("rows") or cfg.get("data") or [])]
@@ -562,13 +572,7 @@ def add_chart(slide, area, root, cfg, accent_rgb=(0x1E, 0x3A, 0x5F)):
     try:
         with contextlib.redirect_stdout(sys.stderr):
             from pptx.dml.color import RGBColor
-            from pptx.enum.chart import (
-                XL_AXIS_CROSSES,
-                XL_CHART_TYPE,
-                XL_LABEL_POSITION,
-                XL_LEGEND_POSITION,
-                XL_TICK_LABEL_POSITION,
-            )
+            from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION, XL_LABEL_POSITION
             from pptx.util import Pt
     except ImportError as exc:
         raise RuntimeError("Install the required package for this operation: " + str(exc.name)) from exc
@@ -586,15 +590,6 @@ def add_chart(slide, area, root, cfg, accent_rgb=(0x1E, 0x3A, 0x5F)):
         ch.legend.position = XL_LEGEND_POSITION.BOTTOM
         ch.legend.include_in_layout = False
     palette = [accent_rgb, (0x0F, 0x76, 0x6E), (0xD9, 0x77, 0x06), (0x7C, 0x3A, 0xED), (0x25, 0x63, 0xEB)]
-    is_bar_like = typ in (
-        XL_CHART_TYPE.COLUMN_CLUSTERED,
-        XL_CHART_TYPE.COLUMN_STACKED,
-        XL_CHART_TYPE.BAR_CLUSTERED,
-        XL_CHART_TYPE.BAR_STACKED,
-    )
-    all_vals = [v for col in rows["values"].values() for v in col]
-    lo_val = min(all_vals) if all_vals else 0.0
-    hi_val = max(all_vals) if all_vals else 0.0
     if typ != XL_CHART_TYPE.PIE:
         for si, ser in enumerate(ch.series):
             cr, cg, cb = palette[si % len(palette)]
@@ -603,28 +598,21 @@ def add_chart(slide, area, root, cfg, accent_rgb=(0x1E, 0x3A, 0x5F)):
                     ser.format.line.color.rgb = RGBColor(cr, cg, cb)
                     ser.format.line.width = Pt(2.25)
                 else:
-                    # Explicitly keep <c:invertIfNegative val="0"/> so LibreOffice never flips negative bars.
-                    ser.invert_if_negative = False
                     ser.format.fill.solid()
                     ser.format.fill.fore_color.rgb = RGBColor(cr, cg, cb)
             except Exception:
                 pass
         try:
             ch.category_axis.tick_labels.font.size = Pt(13)
-            ch.category_axis.tick_label_position = XL_TICK_LABEL_POSITION.LOW
             ch.value_axis.tick_labels.font.size = Pt(12)
-            ch.value_axis.crosses = XL_AXIS_CROSSES.AUTOMATIC
             if cfg.get("axis_format"):
                 ch.value_axis.tick_labels.number_format = cfg["axis_format"]
             if cfg.get("axis_title"):
                 ch.value_axis.has_title = True
                 ch.value_axis.axis_title.text_frame.text = strip_md_bold(cfg["axis_title"])
                 ch.value_axis.axis_title.text_frame.paragraphs[0].font.size = Pt(13)
-            if is_bar_like:
-                if lo_val >= 0:
-                    ch.value_axis.minimum_scale = 0
-                elif hi_val <= 0:
-                    ch.value_axis.maximum_scale = 0 if lo_val < 0 else 1
+            if min(v for series in rows["values"].values() for v in series) >= 0 and typ not in (XL_CHART_TYPE.LINE, XL_CHART_TYPE.LINE_MARKERS):
+                ch.value_axis.minimum_scale = 0
         except Exception:
             pass
     if cfg.get("labels", True):
@@ -639,115 +627,12 @@ def add_chart(slide, area, root, cfg, accent_rgb=(0x1E, 0x3A, 0x5F)):
             pass
     if typ == XL_CHART_TYPE.COLUMN_CLUSTERED and cfg.get("labels", True):
         try:
-            if hi_val > 0:
-                ch.value_axis.maximum_scale = math.ceil(hi_val * 1.22) if hi_val >= 5 else hi_val * 1.22
-            if lo_val < 0:
-                ch.value_axis.minimum_scale = math.floor(lo_val * 1.22) if abs(lo_val) >= 5 else lo_val * 1.22
+            peak = max(x for col in rows["values"].values() for x in col)
+            if peak > 0:
+                ch.value_axis.maximum_scale = math.ceil(peak * 1.22) if peak >= 5 else peak * 1.22
         except Exception:
             pass
     return gf
-
-
-def verify_chart_workbook_and_xml_parity(shape, expected_rows=None):
-    """Verify embedded XLSX workbook vs chart XML <c:numCache>, <c:invertIfNegative val="0"/>,
-    and <c:valAx>/<c:crosses val="autoZero"/> parity after build."""
-    import zipfile
-    import xml.etree.ElementTree as ET
-    from decimal import Decimal
-
-    c_ns = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
-    x_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-    ch = shape.chart
-    root = ET.fromstring(ch.part.blob)
-    is_bar = root.find(f".//{c_ns}barChart") is not None
-    series_nodes = list(root.findall(f".//{c_ns}ser"))
-    val_axes = list(root.findall(f".//{c_ns}valAx"))
-
-    invert_ok = True
-    if is_bar:
-        for snode in series_nodes:
-            inv = snode.find(f"{c_ns}invertIfNegative")
-            if inv is None or inv.get("val") not in ("0", "false"):
-                invert_ok = False
-    crosses_vals = [
-        (ax.find(f"{c_ns}crosses").get("val") if ax.find(f"{c_ns}crosses") is not None else "")
-        for ax in val_axes
-    ]
-    crosses_auto_zero = (not val_axes) or any(cv == "autoZero" for cv in crosses_vals)
-
-    wb_parts = [
-        r.target_part
-        for r in ch.part.rels.values()
-        if not r.is_external and r.reltype.endswith("/package")
-    ]
-    workbook_ok = False
-    mismatches = []
-    points_checked = 0
-    if len(wb_parts) == 1:
-        with zipfile.ZipFile(io.BytesIO(wb_parts[0].blob)) as zf:
-            strings = []
-            if "xl/sharedStrings.xml" in zf.namelist():
-                strings = [
-                    "".join(t.text or "" for t in si.iter(x_ns + "t"))
-                    for si in ET.fromstring(zf.read("xl/sharedStrings.xml"))
-                ]
-            sheet_name = next((nm for nm in zf.namelist() if re.match(r"^xl/worksheets/sheet\d+\.xml$", nm)), "")
-            cells = {}
-            if sheet_name:
-                sheet = ET.fromstring(zf.read(sheet_name))
-                for cell in sheet.iter(x_ns + "c"):
-                    v = cell.findtext(x_ns + "v")
-                    if v is None:
-                        continue
-                    cells[cell.get("r")] = strings[int(v)] if cell.get("t") == "s" else v
-
-            def _col_letter(i):
-                return (_col_letter((i - 1) // 26) if i > 26 else "") + chr(65 + (i - 1) % 26)
-
-            for s_idx, snode in enumerate(series_nodes, 2):
-                col = _col_letter(s_idx)
-                pts = snode.findall(f"{c_ns}val//{c_ns}numCache/{c_ns}pt")
-                for pt in pts:
-                    idx = int(pt.get("idx", "-1"))
-                    cached_txt = pt.findtext(f"{c_ns}v")
-                    addr = f"{col}{idx + 2}"
-                    wb_txt = cells.get(addr)
-                    if cached_txt is None or wb_txt is None:
-                        mismatches.append(f"missing:{addr}")
-                        continue
-                    try:
-                        c_val = float(Decimal(cached_txt))
-                        w_val = float(Decimal(wb_txt))
-                        if not math.isclose(c_val, w_val, rel_tol=1e-12, abs_tol=1e-15):
-                            mismatches.append(f"diff:{addr}:{cached_txt}!={wb_txt}")
-                        points_checked += 1
-                    except Exception:
-                        mismatches.append(f"parse:{addr}")
-            if expected_rows and isinstance(expected_rows, dict):
-                for r_i, lbl in enumerate(expected_rows.get("labels", []), 2):
-                    if cells.get(f"A{r_i}") != lbl:
-                        mismatches.append(f"cat:A{r_i}")
-                for c_i, (sname, svals) in enumerate(expected_rows.get("values", {}).items(), 2):
-                    col = _col_letter(c_i)
-                    if cells.get(f"{col}1") != sname:
-                        mismatches.append(f"series:{col}1")
-                    for r_i, ev in enumerate(svals, 2):
-                        wb_txt = cells.get(f"{col}{r_i}")
-                        if wb_txt is None or not math.isclose(float(Decimal(wb_txt)), float(ev), rel_tol=1e-12, abs_tol=1e-15):
-                            mismatches.append(f"source:{col}{r_i}")
-            workbook_ok = len(mismatches) == 0 and points_checked > 0
-    else:
-        mismatches.append("missing_embedded_workbook")
-
-    return {
-        "shape_id": shape.shape_id,
-        "is_bar_or_column": is_bar,
-        "invert_if_negative_zero": invert_ok,
-        "val_axis_auto_zero": crosses_auto_zero,
-        "workbook_xml_parity": workbook_ok,
-        "points_checked": points_checked,
-        "mismatches": mismatches[:8],
-    }
 
 def read_chart(shape):
     ch=shape.chart
@@ -1004,27 +889,13 @@ def snapshot(slide):
 def inspect_page(slide,entry,page,issues,n,root):
     active=[]
     charts=[]
-    chart_parity=[]
-    expected_chart_rows = chart_rows(root, entry["chart"]) if entry.get("chart") else None
     for sh in slide.shapes:
-        if sh.has_chart:
-            charts.append(read_chart(sh))
-            try:
-                pr = verify_chart_workbook_and_xml_parity(sh, expected_rows=expected_chart_rows)
-                chart_parity.append(pr)
-                if not pr["workbook_xml_parity"]:
-                    issues.append(f"p{n}: chart workbook/XML cache mismatch ({pr['mismatches'][:3]})")
-                if pr["is_bar_or_column"] and not pr["invert_if_negative_zero"]:
-                    issues.append(f"p{n}: bar/column chart missing invertIfNegative=0 guard")
-            except Exception as exc:
-                chart_parity.append({"shape_id": sh.shape_id, "error": str(exc)[:120]})
+        if sh.has_chart:charts.append(read_chart(sh))
         if sh.has_chart or sh.has_table or sh.shape_type==13 or (sh.has_text_frame and sh.text.strip()):
             active.append(sh)
     page["picture_crops"]=[dict(shape_id=sh.shape_id,sha256=hashlib.sha256(sh.image.blob).hexdigest(),
         crop={k:float(getattr(sh,"crop_"+k)) for k in ("left","right","top","bottom")}) for sh in active if sh.shape_type==13]
     page["charts"]=charts
-    if chart_parity:
-        page["chart_parity"]=chart_parity
     page["table_count"]=sum(1 for sh in active if sh.has_table)
     page["shape_ids"]=[sh.shape_id for sh in active]
     page["visible_text"]=[sh.text for sh in active if sh.has_text_frame and sh.text.strip()]
@@ -1403,135 +1274,4 @@ def summarize_pdf_geometry(pages):
         "clipped_text_pages": [p["page"] for p in audited if p["pdf_geometry"].get("clipped_body_text_count", 0) > 0],
         "clipped_image_pages": [p["page"] for p in audited if p["pdf_geometry"].get("clipped_image_count", 0) > 0],
         "dense_overflow_pages": [p["page"] for p in audited if p["pdf_geometry"].get("dense_overflow")],
-        "chart_orientation_review_pages": [
-            p["page"] for p in audited
-            if any(c.get("state") == "needs_review" for c in (p["pdf_geometry"].get("chart_orientation") or []))
-        ],
     }
-
-
-def audit_pdf_chart_bar_orientation(pg, slide_obj, page_dict, n):
-    """Inspect rendered PDF vector rectangles for native bar/column charts to verify that positive
-    and negative bars extend on the correct sides of a shared zero baseline (advisory, non-blocking)."""
-    import xml.etree.ElementTree as ET
-    from statistics import median
-
-    advisories = []
-    if slide_obj is None or not hasattr(pg, "get_drawings"):
-        return advisories
-    pm = _load_pymupdf()
-    if pm is None:
-        return advisories
-    try:
-        drawings = pg.get_drawings() or []
-    except Exception:
-        return advisories
-    if not drawings:
-        return advisories
-
-    c_ns = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
-    a_ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
-    checks = []
-
-    for sh in slide_obj.shapes:
-        if not sh.has_chart:
-            continue
-        try:
-            root = ET.fromstring(sh.chart.part.blob)
-            bar_el = root.find(f".//{c_ns}barChart")
-            if bar_el is None:
-                continue
-            dir_el = bar_el.find(f"{c_ns}barDir")
-            vertical = (dir_el is None) or (dir_el.get("val", "col") == "col")
-            grp_el = bar_el.find(f"{c_ns}grouping")
-            if grp_el is not None and grp_el.get("val") not in ("clustered", "standard", None):
-                continue
-            x0, y0 = float(sh.left or 0) / 12700.0, float(sh.top or 0) / 12700.0
-            x1, y1 = x0 + float(sh.width or 0) / 12700.0, y0 + float(sh.height or 0) / 12700.0
-            chart_box = pm.Rect(x0 - 2.0, y0 - 2.0, x1 + 2.0, y1 + 2.0)
-
-            ser_nodes = list(bar_el.findall(f"{c_ns}ser"))
-            groups = []
-            for snode, ser in zip(ser_nodes, sh.chart.series):
-                vals = [float(v) for v in ser.values if v is not None and float(v) != 0.0]
-                srgb_el = snode.find(f".//{a_ns}solidFill/{a_ns}srgbClr")
-                if srgb_el is None or not srgb_el.get("val") or len(srgb_el.get("val")) != 6:
-                    continue
-                hx = srgb_el.get("val")
-                target_rgb = (int(hx[0:2], 16) / 255.0, int(hx[2:4], 16) / 255.0, int(hx[4:6], 16) / 255.0)
-                rects = []
-                for obj in drawings:
-                    fill = obj.get("fill")
-                    rect = obj.get("rect")
-                    if not fill or len(fill) != 3 or rect is None or not chart_box.contains(rect):
-                        continue
-                    if max(abs(float(c) - t) for c, t in zip(fill, target_rgb)) > 0.02:
-                        continue
-                    if min(rect.width, rect.height) < 0.8:
-                        continue
-                    # Ignore legend swatches (near bottom with near-square tiny footprint when vertical)
-                    if rect.width < 9.0 and rect.height < 9.0 and abs(rect.width - rect.height) < 2.5:
-                        continue
-                    rects.append((rect.x0, rect.y0, rect.y1) if vertical else (-rect.y0, rect.x0, rect.x1))
-                groups.append((vals, sorted(rects)))
-
-            total_nonzero = sum(len(v) for v, _ in groups)
-            neg_count = sum(1 for vals, _ in groups for v in vals if v < 0)
-            entry = {
-                "shape_id": sh.shape_id,
-                "orientation": "column" if vertical else "bar",
-                "nonzero_values": total_nonzero,
-                "negative_values": neg_count,
-                "state": "needs_review",
-            }
-            if total_nonzero < 2:
-                entry["state"] = "skipped"
-                entry["reason"] = "fewer than two nonzero bars"
-                checks.append(entry)
-                continue
-
-            pivots = sorted({round(edge, 2) for _, items in groups for _, lo, hi in items for edge in (lo, hi)})
-            matched_info = None
-            for base in pivots[:400]:
-                signs_ok = []
-                lengths = []
-                valid = True
-                for vals, items in groups:
-                    bars = [b for b in items if min(abs(b[1] - base), abs(b[2] - base)) < 0.6]
-                    if len(bars) != len(vals):
-                        valid = False
-                        break
-                    for v, (_, lo, hi) in zip(vals, bars):
-                        lengths.append((hi - lo, abs(v)))
-                        # Vertical column: PDF y grows downward -> positive bar sits ABOVE baseline (hi ≈ base)
-                        # Horizontal bar: PDF x grows rightward -> positive bar sits RIGHT of baseline (lo ≈ base)
-                        is_pos_side = (abs(hi - base) < abs(lo - base)) if vertical else (abs(lo - base) < abs(hi - base))
-                        signs_ok.append(is_pos_side == (v > 0))
-                if valid and signs_ok and all(signs_ok):
-                    unit = median(length / mag for length, mag in lengths)
-                    if unit > 0 and math.isfinite(unit) and all(
-                        abs(length - mag * unit) <= max(1.0, 0.02 * length) for length, mag in lengths
-                    ):
-                        matched_info = {
-                            "state": "matched",
-                            "bars_checked": len(signs_ok),
-                            "baseline_pt": base,
-                            "pt_per_unit": round(unit, 4),
-                        }
-                        break
-            if matched_info:
-                entry.update(matched_info)
-            else:
-                entry["reason"] = "signed bar baseline/direction mismatch in PDF vectors"
-                advisories.append(f"p{n}: pdf_geometry chart bar orientation needs review (shape {sh.shape_id})")
-            checks.append(entry)
-        except Exception as exc:
-            checks.append({"shape_id": sh.shape_id, "state": "error", "reason": str(exc)[:100]})
-
-    if checks and isinstance(page_dict.get("pdf_geometry"), dict):
-        page_dict["pdf_geometry"]["chart_orientation"] = checks
-    return advisories
-
-
-
-

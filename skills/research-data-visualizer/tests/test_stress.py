@@ -19,13 +19,7 @@ class Stress(unittest.TestCase):
 
     def test_singleton(self):
         r=self.chart('bar_with_error',[dict(g='n',v=3),dict(g='s',v=-1),dict(g='s',v=3)],x_col='g',y_col='v',error_bar_definition='sd')
-        self.assertTrue(r['exported'],r)
-        by_g={d['group']:d for d in r['plot_data']}
-        self.assertEqual(by_g['n']['state'],'one_observation')
-        self.assertIsNone(by_g['n']['err_low'])
-        self.assertIsNone(by_g['n']['err_high'])
-        self.assertIn('n=1',by_g['n']['note'])
-        self.assertEqual(by_g['s']['state'],'drawn')
+        self.assertIn('n=1',r['error'])
 
     def test_time_replicates(self):
         rows=[dict(t=t,y=y) for t,y in [(0,1),(0,3),(1,4),(1,6),(2,None)]]

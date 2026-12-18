@@ -106,63 +106,8 @@ def locate(text,a):
     return {"source":a["source_rel"],"locator":loc,"lines":[start+1,end+1],"quote":q,"context":context,"table_col_units":col_units}
 
 
-_SUP_TO_ASCII = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
-_ASCII_TO_SUP = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")
-
-
-def _exp_to_sup(exp_str: str) -> str:
-    return exp_str.strip().replace("−", "-").translate(_ASCII_TO_SUP)
-
-
-def canonical_unit(raw_unit: str) -> str:
-    """Normalize scientific compound units while preserving numerator/denominator structure."""
-    if not raw_unit:
-        return ""
-    u = unicodedata.normalize("NFC", str(raw_unit)).replace("\u00ad", "").replace("µ", "μ").replace("−", "-")
-    u = " ".join(u.split())
-    u = re.sub(r"\s*([/·⋅*])\s*", r"\1", u)
-    u = re.sub(r"([A-Za-zμ°Ω%Å]+)\s*\^\s*([+-]?\d+)", lambda m: m.group(1) + _exp_to_sup(m.group(2)), u)
-    u = re.sub(r"([A-Za-zμ°ΩÅ]+)(-\d+)(?![A-Za-z0-9])", lambda m: m.group(1) + _exp_to_sup(m.group(2)), u)
-    return u.strip()
-
-
-_BASE_UNITS = sorted(
-    {
-        "%", "‰", "°C", "°F", "K", "mV", "V", "μV", "µV", "kV", "nV", "MV",
-        "mA", "A", "μA", "µA", "nA", "kA", "W", "mW", "kW", "MW", "GW", "μW", "µW",
-        "Hz", "kHz", "MHz", "GHz", "THz", "s", "ms", "μs", "µs", "ns", "ps",
-        "min", "h", "hr", "d", "yr", "years", "year",
-        "nm", "μm", "µm", "mm", "cm", "m", "km", "pm", "Å",
-        "kg", "g", "mg", "μg", "µg", "ng", "pg", "mL", "ml", "μL", "µL", "uL", "L",
-        "M", "mM", "μM", "µM", "nM", "pM", "mol", "mmol", "μmol", "µmol", "nmol",
-        "Pa", "kPa", "MPa", "GPa", "bar", "atm", "eV", "meV", "keV", "MeV", "J", "kJ", "MJ",
-        "Ω", "kΩ", "MΩ", "S", "mS", "F", "mF", "μF", "µF", "C", "mC", "dB", "ppm", "ppb", "rpm",
-        "stations", "station", "pp", "bp", "kb", "Mb", "Gb",
-        "倍", "人", "例", "个", "岁", "天", "年", "分钟", "秒", "小时", "摄氏度",
-    },
-    key=lambda x: (-len(x), x),
-)
-
-_UNIT_ATOM = r"[A-Za-zμµ°ΩÅ]+(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|\s*\^\s*[+−\-]?\d+|-\d+)?"
-_BASE_UNIT_RE = re.compile(
-    r"(?:" + "|".join(re.escape(u) for u in _BASE_UNITS) + r")"
-    r"(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|\s*\^\s*[+−\-]?\d+|-\d+)?(?![A-Za-zμµ°Ω])"
-)
-_OP_FACTOR_RE = re.compile(
-    r"\s*[/·⋅*]\s*(?:\(" + _UNIT_ATOM + r"(?:\s*[/·⋅*\s]\s*" + _UNIT_ATOM + r")*\)|" + _UNIT_ATOM + r")"
-)
-_SPACED_EXP_FACTOR_RE = re.compile(
-    r"\s+[A-Za-zμµ°ΩÅ]+(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|\s*\^\s*[+−\-]?\d+|-\d+)(?![A-Za-z0-9_])"
-)
-_COMP_NUM_RE = re.compile(
-    r"(?:(?P<comp><=|>=|[<>≤≥≈~≃])\s*)?"
-    r"(?P<sign>[+−\-])?"
-    r"(?P<num>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
-    r"(?P<sci>[eE][+−\-]?\d+|\s*[×·x]\s*10(?:\s*\^\s*[+−\-]?\d+|[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|[+−\-]\d+))?"
-)
-
 _HDR_UNIT_PATTERNS = [
-    (re.compile(r"[\(\[（]\s*(" + _BASE_UNIT_RE.pattern + r"(?:" + _OP_FACTOR_RE.pattern + r"|" + _SPACED_EXP_FACTOR_RE.pattern + r")*)\s*[\)\]）]"), 1),
+    (re.compile(r"\((%|‰|°C|°F|µg|μg|mg|kg|km|mL|μL|µL|mV|kPa|MPa|ms|min|nm|mm|cm|GHz|MHz|kHz|Hz|mA|mol|ppm|mmol|mM|μM|µM|g|h|s|L|V|K|W|Pa|d)(?:\s+cm[-−]2|/[A-Za-z0-9²³μµ]+)?\)", re.I), 1),
     (re.compile(r"(?:^|_)pct(?:$|_)", re.I), "%"),
     (re.compile(r"(?:^|_)mA(?:$|_)", re.I), "mA"),
     (re.compile(r"(?:^|_)mV(?:$|_)", re.I), "mV"),
@@ -175,12 +120,12 @@ _HDR_UNIT_PATTERNS = [
 
 
 def _unit_from_col_header(hdr: str) -> str:
-    h = unicodedata.normalize("NFC", str(hdr or "")).replace("\u00ad", "").strip()
+    h = norm(hdr)
     for pat, repl in _HDR_UNIT_PATTERNS:
         m = pat.search(h)
         if m:
             u = m.group(repl) if isinstance(repl, int) else repl
-            return canonical_unit(u)
+            return u.replace("µ", "μ")
     return ""
 
 
@@ -282,94 +227,29 @@ def notes_jaccard(bullets, notes_text):
         return 0.0
     return round(len(b_toks & n_toks) / float(len(b_toks | n_toks)), 3)
 
-def _normalize_number_token(sign: str, num: str, sci: str | None) -> str:
-    s = (sign or "").replace("−", "-") + num.replace(",", "")
-    if sci:
-        sc = re.sub(r"\s+", "", sci).replace("−", "-")
-        if sc[0] in "eE":
-            s += "e" + sc[1:]
-        else:
-            m = re.fullmatch(r"[×·x]10(?:\^?([+-]?\d+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))", sc)
-            if m:
-                exp = m.group(1) if m.group(1) is not None else m.group(2).translate(_SUP_TO_ASCII)
-                s += f"e{exp}"
-    return s
-
-
-def parse_quantities(text: str) -> list[dict]:
-    """Parse structured (comparator, number, full_unit) tokens without truncating compound/spaced/multiline units
-    or misreading exponents (e.g. cm⁻², L⁻¹, 10⁻³) as standalone numeric claims."""
-    raw = unicodedata.normalize("NFC", str(text or "")).replace("\u00ad", "")
-    # Group publisher space-separated thousands on the same line (e.g. '10 705 stations').
-    val = re.sub(
-        r"(?<![\d.])(\d{1,3})(?:[ \u2009\u202f\u00a0]\d{3})+(?!\d)",
-        lambda m: re.sub(r"\s", "", m[0]),
-        raw,
-    )
-    hits: list[dict] = []
-    occupied = 0
-    for m in _COMP_NUM_RE.finditer(val):
-        if m.start() < occupied:
-            continue
-        comp = (m.group("comp") or "").replace("<=", "≤").replace(">=", "≥")
-        sign = m.group("sign") or ""
-        num_start = m.start("sign") if sign else m.start("num")
-        if not comp and num_start > 0 and re.match(r"[A-Za-z0-9_]", val[num_start - 1]):
-            if sign in ("-", "−") and val[num_start - 1].isdigit():
-                # Numeric range such as '10-20 nm': treat hyphen as separator, not negative sign.
-                sign = ""
-                num_start = m.start("num")
-            else:
-                continue
-        stop = m.end()
-        ws = re.match(r"[ \t\u00a0\u2009\u202f\r\n]*", val[stop:])
-        ws_str = ws.group(0) if ws else ""
-        u_start = stop + len(ws_str)
-        bm = _BASE_UNIT_RE.match(val, u_start)
-        end = stop
-        raw_u = ""
-        if bm:
-            cand_end = bm.end()
-            while True:
-                m_op = _OP_FACTOR_RE.match(val, cand_end)
-                if m_op:
-                    cand_end = m_op.end()
-                    continue
-                m_sp = _SPACED_EXP_FACTOR_RE.match(val, cand_end)
-                if m_sp:
-                    cand_end = m_sp.end()
-                    continue
-                break
-            cand_raw = val[u_start:cand_end]
-            # Across a line break, never absorb a bare single-letter word (e.g. 'A' starting a sentence).
-            if "\n" in ws_str and len(cand_raw) == 1 and cand_raw.isascii() and cand_raw.isalpha():
-                cand_raw = ""
-            else:
-                end = cand_end
-                raw_u = cand_raw
-        occupied = end
-        st = m.start() if comp else num_start
-        hits.append({
-            "start": st,
-            "end": end,
-            "comparator": comp,
-            "number": _normalize_number_token(sign, m.group("num"), m.group("sci")),
-            "unit": canonical_unit(raw_u),
-            "literal": val[st:end],
-        })
-    # Propagate shared compound/simple unit across '±' or '+/-' (e.g. 88.4 ± 0.8%, 350 ± 12 mA cm⁻²).
-    for i in range(len(hits) - 1):
-        a, b = hits[i], hits[i + 1]
-        if not a["unit"] and b["unit"]:
-            gap = val[a["end"]:b["start"]]
-            if re.fullmatch(r"\s*(?:±|\+/-)\s*", gap):
-                a["unit"] = b["unit"]
-    return hits
-
+PM_UNIT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([+\-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:±|\+/-)\s*"
+    r"([+\-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*"
+    r"((?:%|‰|°C|°F|µg|μg|mg|kg|km|mL|μL|µL|[fpnuμµmkMGT]?(?:W|V|A|Pa|J|Hz|Ω|mol|M)|mV|kPa|MPa|ms|min|nm|mm|cm|GHz|MHz|kHz|Hz|mA|mol|ppm|mmol|mM|μM|µM|g|h|s|L|V|K|C|m|W|Pa|d|years?|stations?)(?:/(?:[μµumk]?g|[μµum]?L|m[lL]|mol|m[²³]?|s|min|d|h|yr|km[²³]?))?)(?![a-zA-Z0-9_])"
+)
 
 def quantities(text):
-    """Return (number, full_unit) tuples preserving compound/spaced/multiline scientific units."""
-    return [(h["number"], h["unit"]) for h in parse_quantities(text)]
+    out=[]
+    for line in str(text).splitlines():
+        # Scientific publishers group thousands with spaces.
+        val=re.sub(r"(?<![\d.])(\d{1,3})(?:[ \u2009\u202f\u00a0]\d{3})+(?!\d)",lambda m:re.sub(r"\s","",m[0]),norm(line))
+        pm_units={}
+        for pm in PM_UNIT_RE.finditer(val):
+            n1, _n2, u_shared = pm.group(1).replace(",",""), pm.group(2).replace(",",""), pm.group(3).replace("µ","μ")
+            if u_shared:
+                pm_units[n1] = u_shared
+        for n,u in NUM.findall(val):
+            nc = n.replace(",","")
+            uc = u.replace("µ","μ")
+            if not uc and nc in pm_units:
+                uc = pm_units[nc]
+            out.append((nc,uc))
+    return out
 
 def chart_rows(root,cfg):
     f=source(root,cfg["source_rel"])
@@ -441,11 +321,13 @@ def check_slide(slide,texts,root):
     claim_sources.extend(p["new"] for p in slide.get("patches",[]))
     claims=quantities("\n".join(claim_sources))
     for m in slide.get("verified_metrics",[]):claims+=quantities(m)
-    # One matching number cannot justify reversing a threshold or truncating a compound unit.
+    # One matching number cannot justify reversing a threshold.
     def inequalities(line):
-        for h in parse_quantities(line):
-            if h["comparator"] in ("<", ">", "≤", "≥"):
-                yield h["comparator"], h["number"], h["unit"]
+        line=norm(line).replace("<=","≤").replace(">=","≥")
+        for m in NUM.finditer(line):
+            prefix=line[:m.start()].rstrip()
+            if prefix.endswith(("<",">","≤","≥")):
+                yield prefix[-1],m[1].replace(",",""),(m[2] or "").replace("µ","μ")
     cited_limits={v for sp in spans for v in inequalities(sp["context"])}
     for line in body:
         for limit in inequalities(line):
@@ -481,7 +363,7 @@ def check_slide(slide,texts,root):
             seen_cells.add(ident)
             value=rows["values"][b["series"]][rows["labels"].index(b["label"])]
             pos=b["anchor"]
-            if type(pos)!=int or not 1<=pos<=len(spans) or not any(float(n)==value and u==canonical_unit(b["unit"]) for n,u in quantities(spans[pos-1]["quote"])):
+            if type(pos)!=int or not 1<=pos<=len(spans) or not any(float(n)==value and u==b["unit"] for n,u in quantities(spans[pos-1]["quote"])):
                 raise ValueError("chart cell differs from its source quote")
             links.append(dict(cell=[b["series"],b["label"]],anchor=pos,value=value))
         if slide["chart"].get("require_all_cells") and len(seen_cells)!=len(rows["labels"])*len(rows["values"]):
@@ -492,16 +374,18 @@ def check_slide(slide,texts,root):
 
 
 def _paired_uncertainties(text):
-    """Keep estimate, +/- spread, and shared compound/simple unit bound together."""
-    raw = unicodedata.normalize("NFC", str(text or "")).replace("\u00ad", "")
-    hits = parse_quantities(raw)
-    for i in range(len(hits) - 1):
-        a, b = hits[i], hits[i + 1]
-        gap = raw[a["end"]:b["start"]]
-        if re.fullmatch(r"\s*(?:±|\+/-)\s*", gap):
-            if a["unit"] and b["unit"] and a["unit"] != b["unit"]:
+    """Keep estimate, +/- spread, and shared unit bound together."""
+    for match in re.finditer(
+        r"([+\-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?\s*[μµA-Za-z°%‰²³/]*?)\s*(?:±|\+/-)\s*"
+        r"((?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?\s*[μµA-Za-z°%‰²³/]*)",
+        norm(text),
+    ):
+        a = quantities(match[1])
+        b = quantities(match[2])
+        if a and b:
+            if a[0][1] and b[0][1] and a[0][1] != b[0][1]:
                 continue
-            yield (a["number"], b["number"], a["unit"] or b["unit"])
+            yield (a[0][0], b[0][0], a[0][1] or b[0][1])
 
 
 def _intervals(text):
@@ -621,98 +505,3 @@ def audit_ci_and_notes_consistency(slide, spans):
     except Exception:
         return []
     return list(dict.fromkeys(advisories))
-
-
-def audit_slide_quantities(slide, spans):
-    """Non-blocking advisory compound-unit, sign, and comparator quantity audit.
-
-    Detects:
-      - numerator-only truncation of compound units (e.g. '350 mA' vs source '350 mA cm⁻²')
-      - sign flips on signed quantities (e.g. '10.50 mV' vs source '-10.50 mV')
-      - comparator drops/reversals (e.g. '0.50 mg/L' or '>0.50 mg/L' vs source '<0.50 mg/L')
-    Always returns a structured dict and never raises or blocks deck completion.
-    """
-    result = {"tokens": [], "advisories": []}
-    try:
-        snum = slide.get("slide_number", "?")
-        def _clean(s):
-            return re.sub(r"\*\*([^*]+)\*\*", r"\1", str(s or ""))
-
-        notes_str = strip_structural_refs(strip_staging_numbers(_clean(format_speaker_notes(slide.get("speaker_notes", "")))))
-        fields = [
-            strip_structural_refs(_clean(slide.get("title", ""))),
-            *[strip_structural_refs(_clean(b)) for b in (slide.get("bullets") or [])],
-            strip_structural_refs(_clean(slide.get("caption", ""))),
-            notes_str,
-        ]
-        for kc in slide.get("kpi_cards") or []:
-            if isinstance(kc, dict):
-                for kf in ("label", "value", "delta"):
-                    if kc.get(kf) is not None:
-                        fields.append(strip_structural_refs(_clean(kc[kf])))
-        tbl = slide.get("table")
-        if isinstance(tbl, dict) and not tbl.get("source_rel"):
-            fields.extend(_clean(h) for h in (tbl.get("headers") or []))
-            for row in tbl.get("rows") or []:
-                if isinstance(row, list):
-                    fields.extend(_clean(c) for c in row)
-
-        slide_tokens = parse_quantities("\n".join(fields))
-        result["tokens"] = [
-            {"comparator": t["comparator"], "number": t["number"], "unit": t["unit"], "literal": t["literal"]}
-            for t in slide_tokens
-        ]
-        anchor_tokens = []
-        for sp in (spans or []):
-            if isinstance(sp, dict):
-                ctx = str(sp.get("context") or sp.get("quote") or "")
-                anchor_tokens.extend(parse_quantities(ctx))
-                for n, u in sp.get("table_col_units") or []:
-                    anchor_tokens.append({"comparator": "", "number": n, "unit": canonical_unit(u)})
-        if not anchor_tokens:
-            return result
-
-        exact_pairs = {(a["number"], a["unit"]) for a in anchor_tokens}
-        exact_triples = {(a["comparator"], a["number"], a["unit"]) for a in anchor_tokens}
-        advisories = []
-        for tok in slide_tokens:
-            comp, num, unit = tok["comparator"], tok["number"], tok["unit"]
-            if unit and (num, unit) not in exact_pairs:
-                truncated = [
-                    a["unit"] for a in anchor_tokens
-                    if a["number"] == num and a["unit"]
-                    and (
-                        a["unit"].startswith(unit + " ")
-                        or a["unit"].startswith(unit + "/")
-                        or a["unit"].startswith(unit + "·")
-                    )
-                ]
-                if truncated:
-                    advisories.append(
-                        f"Slide {snum}: compound unit truncated '{num} {unit}' (cited source uses '{num} {truncated[0]}')"
-                    )
-                    continue
-            # Sign mismatch check (e.g. -10.50 mV reported as 10.50 mV)
-            if (num, unit) not in exact_pairs:
-                flipped = num[1:] if num.startswith("-") else ("-" + num)
-                if any(a["number"] == flipped and (not unit or a["unit"] == unit) for a in anchor_tokens):
-                    advisories.append(
-                        f"Slide {snum}: sign mismatch on '{num}{(' ' + unit) if unit else ''}' vs cited '{flipped}{(' ' + unit) if unit else ''}'"
-                    )
-            # Comparator mismatch check (e.g. <0.50 mg/L reported as 0.50 mg/L or >0.50 mg/L)
-            if (comp, num, unit) not in exact_triples:
-                src_comps = [
-                    a["comparator"] for a in anchor_tokens
-                    if a["number"] == num and (not unit or a["unit"] == unit) and a["comparator"] in ("<", ">", "≤", "≥")
-                ]
-                if src_comps and comp not in src_comps:
-                    advisories.append(
-                        f"Slide {snum}: comparator mismatch '{comp}{num}{(' ' + unit) if unit else ''}' vs cited '{src_comps[0]}{num}{(' ' + unit) if unit else ''}'"
-                    )
-        result["advisories"] = list(dict.fromkeys(advisories))
-    except Exception:
-        return {"tokens": [], "advisories": []}
-    return result
-
-
-

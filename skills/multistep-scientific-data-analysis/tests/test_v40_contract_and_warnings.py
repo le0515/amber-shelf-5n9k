@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v4.1.1 regression tests: soft warnings/degenerate secondary analysis do not force partial; contract_fields, result_extra, file_map & aliases work."""
+"""v4.1.0 regression tests: soft warnings/degenerate secondary analysis do not force partial; contract_fields, result_extra, file_map & aliases work."""
 from __future__ import annotations
 
 import sys

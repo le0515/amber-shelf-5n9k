@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Academic Presentation Generation, Template Adaptation & Local Editing Engine (v5.0.0).
+"""Academic Presentation Generation, Template Adaptation & Local Editing Engine (v4.1.2).
 
 Zero-dependency Python 3.9+ stdlib core (native PPTX/DOCX/PDF/MD/CSV inventory + valid OpenXML
 `.pptx` fallback) with automatic `python-pptx` master/layout-preserving deck building & localized
@@ -71,7 +71,7 @@ from core_guardrails import (
 
 import native_deck as native
 import evidence
-ENGINE_VERSION = "5.0.0"
+ENGINE_VERSION = "4.1.2"
 DEFAULT_PPTX_NAME = "academic-presentation.pptx"
 
 
@@ -564,9 +564,6 @@ def audit_deck(path,spec,inp,preview):
                     native.pdf_check(pg, audit["pages"][n], n + 1, issues)
                     geo_warns = native.audit_pdf_page_geometry(pg, audit["pages"][n], n + 1)
                     audit["pdf_geometry_warnings"].extend(geo_warns)
-                    if n < len(doc.slides):
-                        bar_warns = native.audit_pdf_chart_bar_orientation(pg, doc.slides[n], audit["pages"][n], n + 1)
-                        audit["pdf_geometry_warnings"].extend(bar_warns)
                     audit["pages"][n]["pdf_text_length"] = len(pg.get_text().strip())
                     if pg.get_pixmap(matrix=pdf.Matrix(0.4, 0.4)).is_unicolor:
                         issues.append(f"p{n+1}: single-color PDF page")
@@ -1324,10 +1321,6 @@ def cmd_build(args: argparse.Namespace) -> int:
             if ci_warns:
                 rec["ci_notes_warnings"] = ci_warns
                 warnings.extend(ci_warns)
-            q_audit = evidence.audit_slide_quantities(sl, rec.get("anchors", []))
-            if q_audit.get("tokens") or q_audit.get("advisories"):
-                rec["quantity_audit"] = q_audit
-                warnings.extend(q_audit.get("advisories") or [])
             ledger.append(rec)
             slides_grounded += 1
             slides_strict_verified += 1
@@ -1345,14 +1338,9 @@ def cmd_build(args: argparse.Namespace) -> int:
             ci_warns = evidence.audit_ci_and_notes_consistency(sl, fb_spans)
             if ci_warns:
                 warnings.extend(ci_warns)
-            q_audit = evidence.audit_slide_quantities(sl, fb_spans)
-            if q_audit.get("advisories"):
-                warnings.extend(q_audit["advisories"])
             rec_fb = {"slide": snum, "anchors": fb_spans, "metrics": [], "links": [], "warning": str(exc)}
             if ci_warns:
                 rec_fb["ci_notes_warnings"] = ci_warns
-            if q_audit.get("tokens") or q_audit.get("advisories"):
-                rec_fb["quantity_audit"] = q_audit
             ledger.append(rec_fb)
     write_json_lf(output_dir / "claim-source-map.json", ledger)
     answer_text = ""
@@ -1735,7 +1723,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         print(f"BUILD FAIL: {len(effective_errors)} error(s): {effective_errors[:6]}")
         return 1 if args.strict else 0
     if actionable_fixes:
-        print(f"BUILD NEEDS_FIX (PPTX+PDF saved — fix these {len(actionable_fixes)} issue(s) and re-run build): case_id={cid} slides={actual_slides} backend={backend_used} preview={preview_info['status']}")
+        saved = "PPTX+PDF" if preview_info.get("pdf_rendered") and preview_info.get("pdf_file") else "PPTX"
+        print(f"BUILD NEEDS_FIX ({saved} saved - fix these {len(actionable_fixes)} issue(s) and re-run build): case_id={cid} slides={actual_slides} backend={backend_used} preview={preview_info['status']}")
         for fx in actionable_fixes[:8]:
             print(f"  [FIX]: {fx}")
         return 0

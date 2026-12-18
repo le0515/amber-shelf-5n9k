@@ -56,6 +56,19 @@ class LedgerTests(unittest.TestCase):
             rc = engine.main()
         return rc, read(self.o / "validation.json")
 
+    def test_spearman_alias_preserves_primary_test_and_explicit_override(self):
+        data = "x,y\n1,1\n2,4\n3,9\n4,16\n5,25\n"
+        rank = dict(id="R", type="Spearman", x_col="x", y_col="y")
+        override = dict(rank, id="P", primary_test="pearson")
+        rc, v = self.execute(data, analyses=[rank, override])
+        self.assertEqual(rc, 0, v)
+        metrics = read(self.o / "metrics-registry.json")
+        self.assertAlmostEqual(metrics["R.p_primary"], 2 / 120)
+        self.assertEqual(metrics["R.p_primary"], metrics["R.p_spearman"])
+        self.assertEqual(metrics["P.p_primary"], metrics["P.p_pearson"])
+        self.assertEqual([r["recommended_test"] for r in rows(self.o / "analysis-samples.csv")],
+                         ["spearman", "pearson"])
+
     def test_correlation_screening_is_a_result(self):
         import os
 

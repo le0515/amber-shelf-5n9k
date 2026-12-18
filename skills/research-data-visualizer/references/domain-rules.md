@@ -1,15 +1,66 @@
-# 科研数据可视化领域规范与高级选项（v5.0.0）
+# 让图形对应研究设计
 
-## 1. 图表类型与统计编码细则
-- **`bar_with_error` / `point_summary`**：支持单因子与双因子分组；`error_bar_definition`（支持 `error_bar` / `error_mode` 别名）取 `sd` / `se` / `ci95`（精确双侧 Student-t 临界值，无 SciPy 时采用标准库精确表与 Cornish-Fisher 近似）/ `iqr` / `none`。`bar_with_error` 强制 `y=0` 基线（`truncated_baseline: false`）；单观测 `n=1` 组优雅绘值且不画伪误差线并记录显式说明（`state="one_observation"`），零离散组安全标记（`state="zero_dispersion"`, 无 NaN）；所有误差线端点（`mean`, `err_low`, `err_high`, `n`, `error_mode`, `state`, `note`）同步写入 `error_bar_ledger` 与 `figure_data_summary.csv`（`detail_kind=error_bar`）。双因子分组保留实测 `0` 计入有效 `n`，空组合写入 `detail_kind=empty_cell`（≤ 36 组合逐槽标 `NA`，> 36 组合省略槽标并在图注引导查阅明细表）。
-- **`box` / `violin`**：支持 `group_order`（含 SQLite `"1"` ↔ `"1.0"` 数值规范等价）、`show_points: true` 与不交叉 Kruskal-Wallis + Holm 显著性括号；分类标签经 8 档字形实测防重叠排版。
-- **`line`**：支持数值、ISO 日期与有序分类 x 轴及 `log_x`/`log_y`；重复 `x` 需显式声明 `replicates: "mean"` 或 `"median"`，支持 `sd`/`se`/`ci95`/`iqr` 阴影误差带（或 `error_style: "bars"` 误差棒及单点复测自动误差棒），缺失 `y` 保持断线，单观测点 `n=1` 不画伪误差带并登记 `error_bar_ledger`。
-- **`scatter`**：支持 `group_col` 差异颜色/标记、`log_x`/`log_y` 及 `show_trendline: true`（分组 OLS + 95% CI 阴影带 + 智能避让角注 `r/ρ/R²/p`）。
-- **`heatmap_corr`**：2–18 列相关热图，`cividis` 色盲友好配色与 WCAG 自动反色文字，逐格标注 `r`（或 `NA(n<3)` / `const`）与有效配对数 `n=`；导出完整 `pairwise_n_ledger`，清晰区分 `reason="insufficient_n"`（`n<3`）与 `reason="constant_variable"`（`r=null`），全部上三角配对写入 `figure_data_summary.csv`。
-- **`histogram`**：单变量分布直方图，附均值/SD/中位数标注。
+## 从问题选择图型
 
-## 2. 字形实测排版、边界审计与契约核验
-- 支持可选 `subtitle` 字段；基于 Matplotlib 渲染器 / Pillow 字体度量（缺省时 CJK 感知启发式回退）实测主副标题、图例、坐标轴标签与刻度字形边界，自动换行并动态扩展画布与边距。
-- 所有 `.svg`（`svg.fonttype='none'`）、`.pdf`（`pdf.fonttype=42`）与 300-DPI `.png` 均以 `bbox_inches="tight", pad_inches=0.14` 导出；出图后自动执行边界非背景墨迹像素、SVG XML 合法性与文本碰撞审计，结果写入 `layout_audit`（`data-provenance-audit.json`、`result.json`、`validation.json` 与 `figure_data_summary.csv`）。
-- 自动生成 `figure_composite.png`、`accessibility-audit.json` 与四联灰度/CVD 审计预览 `$WORK/accessibility_audit.png`；支持 `file_map`、`contract_fields`/`result_extra`、`figures/` 镜像与 `accessibility_audit.json` 别名；软告警保留在 `warnings[]` 不降级 `result.json["status"]`。
-- 复跑与独立核验：`python3 -B /app/output/verify_data_viz.py --output-dir /app/output --input-dir /input` 与 `python3 -B /app/output/plot_repro.py /input /app/work/recheck`。
+| `chart_type` | 变量安排 | 图注需要交代 |
+|---|---|---|
+| `scatter` | 不同的 `x_col` 与 `y_col`，可按 `group_col` 分层 | 点代表什么，拟合是否按组，阴影的含义 |
+| `line` | 采样时间或有顺序的横坐标，分组为不同序列 | 采样间隔、缺测、同日重复如何汇总 |
+| `paired` | `pair_id` 标识同一个体，`x_col` 为两个阶段 | 方向、完整配对数、未配齐数 |
+| `box`、`violin` | 数值型 `y_col`，横轴和 `group_col` 可组成两因素 | 中位数、四分位区间、单点与组内样本量 |
+| `bar_with_error` | 分组汇总，保留零基线 | 中心量是均值还是中位数，误差线的定义 |
+| `histogram` | 只选一个数值字段，填 `x_col` 或 `y_col` | 分箱方式、单位和有效观测数 |
+| `heatmap_corr` | `columns` 明确列出 2 至 18 个不同的数值变量 | Pearson 相关、共同有效数和缺值说明 |
+
+`group_order` 依次列出所有组别。双因子图用 `x_order` 控制横轴顺序，`group_order` 控制第二个因素。任何组别缺失先核实来源。`missing_tokens_by_column` 可区别数值无效码与有效类别名。
+
+## 同一对象与同一时间是两个问题
+
+```json
+{
+  "chart_id":"C",
+  "source_rel":"paired.csv",
+  "chart_type":"paired",
+  "title":"同一试件处理前后的硬度",
+  "x_col":"阶段",
+  "y_col":"硬度",
+  "x_label":"测量阶段",
+  "y_label":"表面硬度 (HV)",
+  "pair_id":"试件编号",
+  "group_order":["处理前","处理后"],
+  "figure_caption":"每条连线代表同一试件的两次测量，差值按处理后减处理前定义。"
+}
+```
+
+对象成对时按标识连接，确认每个阶段只有一个有效值。单独列出缺少某个阶段的对象。若每次取样来自不同个体，按时间汇总独立观察，图注说明抽样方式。
+
+- 数值横轴保留间距，完整 ISO 日期按日历间隔定位。`shared_x` 适合不同组共享一个采样计划，只有所有组都没记录的日期需在输入中显式标明缺测。
+- 同组同日有重复记录时，明确设置 `replicates` 为 `mean` 或 `median`。`error_bar_definition` 可选 `none`、`sd`、`se`、`ci95`、`iqr`。标准差描述样本离散，标准误和均值的置信区间描述估计精度。四分位距使用中位数为中心。
+- 散点的 `show_trendline` 对应组内线性拟合，阴影为均值响应的区间。相关和拟合都需核对离群点、取值范围与潜在分层。对数轴只用于取值和区间都在定义域内的情况。
+- 建议小样本显示 `show_points`。只看分布时将 `group_inference` 设为 `false`。已决定检验但不在图面标注时可用 `annotate_stats`。报告推断结果时核对假设、分组与多重比较。
+- 相关热图以零为中心，用蓝色和暖色表示不同方向。每一格使用该对变量的共同观测。样本不足或方差为零时显示缺值，避免把缺值画成零相关。
+
+## 检查最终图面
+
+联图各面板按输入顺序排列。原始图、灰度及两种模拟预览每六幅组成一张检查图，文件和行号见 `accessibility-audit.json` 的 `preview_index`。模拟只能辅助判断，还要在最终显示尺寸查看图例、标签和数据点能否分辨。
+
+按实际要求交付 SVG、PNG 或 PDF。Matplotlib 和 Pillow 支持完整导出。缺少绘图库时核对实际生成格式和可用图型。`passthrough` 接收外部产物列表 `passthrough_files`，外部成图需要独立提供生成脚本，内置重画命令只处理由引擎绘制的面板。
+
+[绘图与复画命令](../SKILL.md)
+
+## 相关矩阵与空组合图注
+
+
+相关热图的完整矩阵保存在 correlation-cells.csv。检查有效配对数和空值原因，原始摘要仍只列一次无序变量对。逐格使用实际色阶的 sRGB 颜色核对文字对比度。通过 accessibility-audit.json 查原图尺寸与 DPI，在工作目录按 preview_sheets 打开每张模拟预览，按任务要求交付预览。重画同时复算两张数据表。
+
+## 按需独立复现
+
+工单明确要求复跑、关键结果有疑点或发布前做独立复核时，沿用主流程变量，在空目录执行下列命令。完整重算耗时较长，日常验收使用主流程第三条命令。
+
+```bash
+python3 -B "$OUT/plot_repro.py" "$INPUT" "$WORK/recheck"
+```
+
+## 文件与领域验收
+
+主流程先检查当前清单、必交件和输入输出摘要，再用 `--with-domain` 调用当前构建生成的领域脚本。验收明细保存在工作目录的 `delivery-review.json`。文件缺失或摘要变化时，检查失败并跳过领域脚本。

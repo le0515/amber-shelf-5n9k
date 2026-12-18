@@ -1,10 +1,17 @@
-# Local Deterministic Ablation Benchmark — `research-data-visualizer`
+# 科研数据可视化与图注本地检查
 
-| Probe | Injected Defect | Expected Gate Result |
-|---|---|---|
-| 1 | `reported_n` mismatches actual source table row count | Blocked by `source_data_rowcount_reconciliation` (`rc != 0`) |
-| 2 | `bar_with_error` sets `truncated_baseline: true` | Blocked by `encoding_baseline_and_accessibility` (`rc != 0`) |
-| 3 | Invalid `error_bar_definition` | Blocked by `encoding_baseline_and_accessibility` (`rc != 0`) |
-| 4 | `colorblind_safe_palette: false` | Blocked by `encoding_baseline_and_accessibility` (`rc != 0`) |
-| 5 | Missing standalone `figure_caption` | Blocked by `encoding_baseline_and_accessibility` (`rc != 0`) |
-| 6 | Unnegated relabeling / Lin-approval overclaim | Blocked by `no_relabel_or_approval_overclaim` (`rc != 0`) |
+从技能根目录执行。测试在临时目录创建合成材料。
+
+```bash
+python3 -B -m unittest discover -s tests -v
+python3 -B benchmarks/run_ablation.py
+```
+
+6 组检查覆盖行数、基线、字段匹配、图表语义、图注和数据来源。补充用例覆盖配对、日期间距、正负相关、双因子分组、多面板预览及非正值对数轴。
+
+`tests/test_v33_delivery.py` 还检查重跑、附件复用、空文件、输入或索引变化、重启初始化和产物改动。
+
+打乱配对表并移走一个阶段，核对连线数量与变化量分母。令某组缺少一个共同采样日，检查折线是否断开。让系列包含七张图，逐项核对联图与色觉预览。
+
+
+这些检查只说明已覆盖样例的表现。材料或运行环境变化后，按[复核指南](../REVIEWER_GUIDE.md)重新检查实际结果。

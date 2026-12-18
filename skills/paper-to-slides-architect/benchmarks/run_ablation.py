@@ -74,7 +74,7 @@ def _run_probe(inp: pathlib.Path, work: pathlib.Path, out: pathlib.Path, spec: d
     sp.write_text(json.dumps(spec, indent=2), encoding="utf-8")
     p = subprocess.run(
         [
-            sys.executable, str(ENGINE), "build",
+            sys.executable, "-B", "-X", "utf8", str(ENGINE), "build",
             "--spec", str(sp),
             "--case", str(inp / "sample-case.json"),
             "--input", str(inp),
@@ -84,7 +84,7 @@ def _run_probe(inp: pathlib.Path, work: pathlib.Path, out: pathlib.Path, spec: d
             "--strict",
             "--no-preview",
         ],
-        capture_output=True, text=True,
+        capture_output=True, encoding="utf-8",
     )
     return p.returncode
 
@@ -101,8 +101,8 @@ def main() -> int:
                 (inp / f.name).write_bytes(f.read_bytes())
 
         rc_init = subprocess.run(
-            [sys.executable, str(ENGINE), "init", "--case", str(inp / "sample-case.json"), "--input", str(inp), "--work", str(work), "--output", str(out)],
-            capture_output=True, text=True,
+            [sys.executable, "-B", "-X", "utf8", str(ENGINE), "init", "--case", str(inp / "sample-case.json"), "--input", str(inp), "--work", str(work), "--output", str(out)],
+            capture_output=True, encoding="utf-8",
         )
         assert rc_init.returncode == 0, rc_init.stdout + rc_init.stderr
 

@@ -1,4 +1,4 @@
-# G01 系列图素材复用与风格统一 — 领域规则、三路径参考与生图锚定模板（v5.0）
+# G01 系列图素材复用与风格统一 — 领域规则、三路径参考与生图锚定模板（v4.1）
 
 ## 1. CSS `<style>` 剥离内联与色板锁规则
 1. **完整 CSS 解析与剥离**：`harmonize()` 先解析全部 `<style>` 块（含 `:root` 自定义属性、`var(--x, fallback)`、元素/类/ID/属性选择器以及后代 `A B` 与直接子代 `A > B` 作用域），将匹配声明按 CSS 优先级内联至元素后移除旧 `<style>` 节点，杜绝旧 CSS 类覆盖或 off-palette 颜色泄漏。
@@ -8,8 +8,7 @@
 ## 2. 同目录区分、多形态 `assets_map` 与 `<symbol>`/`<use>` 复用
 1. **同目录智能区分**：即使 `sample_tube.svg` 等素材与 `series_a.svg` 位于同一目录，`init` 仍依据 `assets_map.json` 引用、路径关键词（`assets/`/`icons/`）及 `series_*`/`output_contract` 命名精准区分系列图与素材文件。
 2. **多形态 `assets_map.json`**：同时支持扁平字典（`{"tube": "tube.svg"}`）、富对象字典（`{"tube": {"file": "...", "required_counts": {"series_a": 1}, "label": "Sample Tube", "aliases": [...]}}`）、嵌套结构（`{"assets": {...}, "stage_to_asset": {...}}`）与列表数组（`[{"id": "...", "file": "..."}]`）。
-3. **原地替换、标签回退与 `<symbol>`/`<use>` 注入**：优先按 `id` / `data-object` / `class` / `stage_to_asset` 匹配 `<g>`；若对象组缺少属性，则按组内 `<text>` 标签回退定位（`match: "label_ancestor"`）。显式 `asset_bindings` / `replace_asset` 同时支持 SVG 与 PNG/JPG 素材，严格在父 `<g>` 原索引位原地插入，保留宿主 `transform`/`clip-path`/`opacity`/`mask`、原有 `<text>` 标签与外部箭头，通过无碰撞前缀保障内部 `#id`/`url(#...)` 引用完整，并核对 `required_counts`。
-4. **写前 SVG/PNG 完好校验与位图不变性审计**：所有 SVG 写入/替换前经 XML 与 ID/引用完好校验，所有 PNG/JPEG 经文件头 + `PIL.Image.verify()` + 重开 `im.load()` 与正尺寸校验后原子替换；位图在 `raster_checks` 或 `external_figures` 中配置 `boxes`/`protected_boxes` 与 `source_image` 时自动报告 `outside_changed_pixels`（提示性告警，绝不将有效交付降级为 `partial`）。
+3. **标签回退与 `<symbol>`/`<use>` 注入**：优先按 `id` / `data-object` / `class` / `stage_to_asset` 匹配 `<g>`；若对象组缺少属性，则按组内 `<text>` 标签回退定位（`match: "label_ancestor"`），保留原有 `<text>` 标签、父级 `transform` 与外部箭头，将素材统一注册为 `<defs><symbol id="sym_..." viewBox="0 0 vw vh">` 并通过兼容 PyMuPDF 与 SVG 2.0 的 `<use href="#sym_..." xlink:href="#sym_..." width="vw" height="vh" transform="matrix(...)"/>` 复用，并核对 `required_counts`。
 
 ## 3. 科学符号不变量与优雅降级
 1. **逐标签不变量**：`panel_check()` 严格核查每个 `<text>` 的数值、科学计数法、比较符（`<=`/`>=`/`≤`/`≥`/`±`）、反应箭头（`→`/`⇌`）、上下标、单位大小写（`mW`≠`MW`、`mg`≠`Mg`）以及 `protected_by_file` 整词片段。
@@ -40,9 +39,6 @@ Exact Scientific Content to Preserve (DO NOT alter counts, order, directions, nu
   "raster_checks": {
     "panel.png": {
       "size": [1536, 1024],
-      "source_image": "panel.png",
-      "boxes": [[100, 80, 420, 180]],
-      "protected_boxes": [[500, 200, 900, 500]],
       "regions": [{"name": "module_a", "box": [120, 200, 480, 460], "min_ink": 0.01}],
       "arrows": [{"box": [490, 310, 610, 360], "direction": "right", "threshold": 100}]
     }

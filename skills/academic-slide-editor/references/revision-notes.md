@@ -1,10 +1,10 @@
-# 本地修订引擎演进记录（v5.0.0）
+# 本地修订引擎演进记录（v4.1.0）
 
-## 5.0.0
-- 新增原生类别图表定点编辑（`update_chart_point` / `edit_chart_point`），支持柱状图、水平条形图与折线图的无歧义 `(series, category)` 查找与重复分类安全拦截，同步修改图表 XML `<c:numCache>` 与内嵌 `.xlsx` 单元格并完整保留数字格式与未改包部件；超出手动固定轴限时发出非阻断 `warnings[]`。
-- 新增可选单点标签防重叠微调（`nudge_chart_label` / `reposition_label`，纯 opt-in），对目标单点写入标准 OOXML `<c:dLbl>`（`<c:layout><c:manualLayout>` 与/或 `<c:dLblPos>`），确保内嵌工作簿与其余页零改动。
-- 新增非阻断前后渲染 PDF RGB 像素差分审计（`render_diff_audit`），核查未改页 0 像素变化并检测被遮挡的隐形替换（如 `replace_image` 在目标框内产生 0 可见像素变化），结果记入 `page-audit.json` 与 `warnings[]` 绝不阻断交付。
-- 精简 `SKILL.md` 至 80–90 行高信噪比结构，完整保留非阻断健康交付（`status == "completed"`）、二次回读验真与 PyMuPDF PDF 几何审计。
+## 4.1.0
+- 彻底移除因弱锚点触发的页面修订暂缓逻辑（`withheld_pages`），所有合法结构化编辑忠实落盘，未核验锚点以 `anchor_status: "unverified_warning"` 与 `warnings[]` 透明记录。
+- 清晰分离真实结构性错误与软性审阅提示：当成稿正常打开、回读通过且满足 `output_contract` 时，`result.json["status"]` 保持 `"completed"`，摘要客观呈现修订详情（无冗余待复核前缀）。
+- 新增 PyMuPDF 渲染后 PDF 几何审计（逐行文本碰撞、文本-前景图碰撞、页外裁切与拥挤度），写入 `page-audit.json["pages"][i]["pdf_geometry"]` 与 `pdf_geometry_summary`；支持 Windows/Linux 自动定位 LibreOffice。
+- 增强 `output_contract` / `task.md` 文件名与结果字段自动对齐，完善 `edit_existing` 与 `from_template` 双模式体验。
 
-## 4.x / 3.x 基线能力（完整保留）
-- 跨格式 run 改字保护手动换行与动态页码域、`replace_paragraphs`、`replace_cell`、`replace_image`、整表原生图表缓存与内嵌工作簿回读验真、未改页 XML 哈希守护、`starting_deck_backup.pptx` 自动备份及 PyMuPDF 渲染后 PDF 几何审计。
+## 3.3.x 基线能力（完整保留）
+- CSV 单元格依据核对（唯一键、目标字段与物理行定位）、跨格式 run 改字保护手动换行与动态页码域、`replace_paragraphs`、`replace_cell`、`replace_image`、原生图表缓存与内嵌 Excel 工作簿回读验真、未改页 XML 哈希守护及 `starting_deck_backup.pptx` 自动备份。

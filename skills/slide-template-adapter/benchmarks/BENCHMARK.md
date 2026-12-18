@@ -1,12 +1,14 @@
-# 学术演示稿模板适配验证
+# Guardrail Ablation Benchmark — `paper-to-slides-architect`
 
-在技能根目录运行以下两条命令。程序在临时目录中生成输入并读取成稿。
+`run_ablation.py` verifies 6 deterministic academic-presentation guardrails:
 
-```bash
-python3 -B -m unittest discover -s tests -v
-python3 -B benchmarks/run_ablation.py
-```
+| Probe | Failure Mode | Expected Result |
+|---|---|---|
+| P1 | Slide count violates fixed `slide_count_target` | Blocked (`FAIL`) |
+| P2 | Wall-of-text density violation (`> 6` bullets / `> 140` words) | Blocked (`FAIL`) |
+| P3 | Unverified metric (`99.9%` not in `/input/` paper) | Blocked (`FAIL`) |
+| P4 | Placeholder figure (`placeholder_figure1.png`) referenced | Blocked (`FAIL`) |
+| P5 | Ungrounded verbatim quote in `source_anchors[]` | Blocked (`FAIL`) |
+| P6 | False claim that technical file checks certify scientific quality | Blocked (`FAIL`) |
 
-第一条覆盖从材料新建、双向宽高比迁移、自动选版、换序、合并格、图片裁切和长备注，以及输入变化与交付物改动。第二条以一份可构建规格为对照，分别改动页数、正文密度、数值、图片路径、引文和结论表述，检查严格模式下的响应。
-
-两组命令使用 `--no-preview`。视觉表现用[渲染样例](../examples/minimal-demo/README.md)核对。
+Run locally: `python3 benchmarks/run_ablation.py`.

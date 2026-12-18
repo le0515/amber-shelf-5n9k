@@ -1,23 +1,66 @@
-# 科研数据清洗与质控领域规范（Domain Rules v5.0.0）
+# 字典、量值与记录去向
 
-## 1. 五态缺失与真值 0 严格分离（零静默填补）
+## 先确定一行的含义
 
-| 原始状态 | 典型示例 | 清洗后数值格 | 伴生 `*_status` 列 | 允许填补均值/0？ |
-|---|---|---|---|---|
-| 真值零（`true_zero`） | `0`, `0.0`, `0.00` | `0`（仿射温标按公式换算） | 留空 | 保留真实数值 |
-| 空白缺失（`blank_missing`） | `""`, 纯空格 | 留空 `""` | `missing_entry` | **严禁** |
-| 无效哨兵码（`invalid_sentinel`） | `-999`, `-999.00`, `NA`, `null`, `缺失` | 留空 `""` | `invalid_sentinel` | **严禁** |
-| 未检出（`not_detected`） | `ND`, `N.D.`, `not detected`, `未检出` | 留空 `""` | `not_detected` | **严禁** |
-| 低于检出限/定量限（`below_LOD`） | `<LOD`, `<LOQ`, `BDL`, `BLQ`, `<0.05`, `低于检出限` | 留空 `""` | `below_LOD` | **严禁** |
+工单、数据字典和源表脚注共同决定单位、主键和缺失码。记录来源是论文汇总、转录记录还是独立试件。对照列名与原始字符，区分编号 000、文字类别 NA、空单元格和测量零。
 
-## 2. 编码、科学计数法与独立 `unit_column` 精确 SI 换算
+`table_rules` 的每个对象说明一张表。`table_rel` 与输入目录相对，`output_name` 在清洗子目录中唯一。`column_rename_map` 指向新列名，`primary_key_columns` 和 `unit_column` 均引用原列。两个字段互换名称时，以原名绑定各自的规则。
 
-- **字节与文本修复**：自动识别并修复 UTF-8/UTF-16 BOM、GB18030/CP1252、CRLF、零宽字符（`U+200B`/`U+FEFF`）、全角数字/标点与典型乱码（`Âµ`→`µ`、`â€“`→`-`），所有输出统一为 UTF-8 LF 无 BOM，`/input/` 绝对只读。
-- **大小写敏感 SI 十进制换算**：严格区分 `mW` 与 `MW`、`m` 与 `M`；支持行内单位后缀与独立 `unit_column` 换算、无冲突 `unit_aliases` 以及仿射换算 `{"factor": 1, "offset": 273.15}`；全程使用 `Decimal` 避免浮点漂移，换算后自动同步单位列（除非设置 `preserve_raw_unit_column: true`）。行内单位与单位列不一致时保留原值并标 `UNIT_CONFLICT`。
-- **排版科学计数法与单位幂次保护**：仅将显式 `尾数 × 10上标`（如 `1.20×10⁻³ mW`、`1.2x10^-3 mW`）解析为十进制数值，保持 `m²`、`cm⁻²`、`s⁻¹` 等单位幂次完整不变；不完整表达式（如 `10⁻²`、`3×10⁻`、`1×10⁻³ ± 4`）原样保留。
+## 按列记录量值
 
-## 3. 前导零主键、日期保真与质控异常处置
+下面一列把摄氏温度换算为开尔文。换算顺序为测量值乘 `factor` 再加 `offset`。只有乘法时可以直接填写系数。原值为 0 °C 时结果为 273.15 K。
 
-- **主键与前导零**：编号/批次列设 `role: "identifier_or_text"`（或纳入 `primary_key_columns`）即可原样保留 `000`/`001`/`007`；去重支持 `most_complete` / `first` / `last`，不完整复合主键自动保留不误并，严格保证 `rows_raw - dedup_removed == rows_cleaned`。
-- **日期标准化**：`role: "date"` 列将无歧义日期（`2025/3/5`、`15/03/2025`、`2025年3月5日`、`12 Mar 2025`）规范为 `YYYY-MM-DD`；月日歧义斜杠日期（如 `03/04/2025`）保留原值并标 `AMBIGUOUS_DATE`。
-- **越界打标与软告警分离**：超出 `[physical_min, physical_max]` 仅写入 `*_qc_flag` 与 `cleaning-audit-log.csv` 并保留原值；歧义日期、未映射单位保留、越界打标与措辞提醒均属软复核告警，记录在 `warnings[]` 且不将完整有效交付误降级为 `partial`。
+```json
+{
+  "column": "temperature",
+  "role": "numeric_metric",
+  "unit_column": "temperature_unit",
+  "target_unit": "K",
+  "unit_conversions": {"°C": {"factor": 1, "offset": 273.15}, "K": 1},
+  "sentinel_values": ["-999"],
+  "physical_min": 0,
+  "rule_id": "TEMP-01",
+  "rationale": "The source dictionary records temperature in °C or K."
+}
+```
+
+- `significant_digits` 按有效数字控制输出。物理范围按未舍入的目标单位数值判断。若精度和测量分辨率不明确，保留原始精度。
+- 单位列随数值一起更新。工单要求保留原单位列时设 `preserve_raw_unit_column`，并在结果列名或字典写清目标单位。共用单位列的指标应采用同一目标单位，若存在冲突先分列。
+- `UNIT_CONFLICT` 表示行内后缀与单位列不同，`UNMAPPED_UNIT` 表示缺少换算，`MISSING_UNIT` 表示应有的单位缺失。只有已知缺失单位等于目标单位时才启用 `assume_target_if_unit_missing`。
+- `role` 选 `date` 时，无歧义日期写成 ISO 形式。无法确定月日顺序或日历本身无效时，保留原文供核对。
+
+## 分清缺失和删失
+
+| 字段含义 | 结果记录 |
+|---|---|
+| 测量零 | 作为数值参与换算和范围核对 |
+| 空白 | `missing_entry` |
+| 字典规定的无效码 | `invalid_sentinel` |
+| 未检出，如 ND | `not_detected` |
+| 低于检出限或定量限，如 <LOD | `below_LOD` |
+| 超出物理范围 | 保留数值并在 `*_qc_flag` 记录 `OUT_OF_BOUNDS` |
+
+`review_sentinel_candidates` 是源表中发现的候选码。设定物理范围后，候选列表中超出范围的数字会按无效码处理。先移除字典未确认的候选，普通越界值保留并打标。`sentinel_values` 只列确认的码。小于某个阈值的记录保留原始限定信息，后续若分析删失数据还要回看审计表。
+
+## 决定能否合并
+
+手写 `dedup_policy` 时以完整键精确匹配为起点。启用 `normalize_key` 会放宽大小写、空格和连字符匹配，需要字典依据。若建议的复合键策略启用了 `match_case_variants_with_identical_data`，只有其余清洗字段和标记一致时才合并大小写变体。
+
+缺少任何一段主键都分别保留。未指定 `keep` 且同键记录存在冲突时，检查 `retained_conflict`。若已明确保留规则，可选 `first`、`last` 或 `most_complete`。精度、单位和质控标记同样影响合并判断。
+
+从 `record-map.csv` 的 `source_record` 追到 `canonical_record` 和 `clean_record`。`cleaning-audit-log.csv` 记录更细的字段变化。用[执行说明](../SKILL.md)中的命令复核。
+
+## 单位、缺失与重复记录
+
+
+用列级 unit_aliases 声明有依据的单位别名，保持 SI 前缀大小写。未检出、低于检出限或缺失时，只统一等价且同尺度的已知标签，保留状态和空数值。不得根据空单位补造测量。CSV 审计与 JSON 的 entries 逐行对应。
+
+相同主键下按明确的保留规则合并时，逐列记录被舍弃的原值、保留值和两行位置。真实零值、未检出、低于检出限分别保留。等价单位别名不能改变数量级。
+
+## 按需独立复现
+
+工单明确要求复跑、关键结果有疑点或发布前做独立复核时，沿用主流程变量，在空目录执行下列命令。完整重算耗时较长，日常验收使用主流程第三条命令。
+
+```bash
+python3 -B "$OUT/reproduce_clean.py" --input-dir "$INPUT" --rebuild-dir "$WORK/recheck"
+```

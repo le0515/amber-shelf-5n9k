@@ -5,6 +5,30 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 import ppt_engine as e
 
 class Integrity(unittest.TestCase):
+    def test_table_source_columns_and_rows(self):
+        try:
+            from pptx import Presentation
+        except ImportError as exc:
+            self.fail(f"Install python-pptx to run the table regression test: {exc}")
+        import native_deck as nd
+        deck = Presentation()
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        area = (0, 0, 4000000, 2000000)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / "data.tsv"
+            cfg = dict(source_rel=src.name, columns=["mass", "group"])
+            for raw in ("group\tmass\tmass\nA\t0\t9\n", "group\tweight\nA\t1\n",
+                        "group\tmass\nA\n", "group\tmass\nA\t1\t2\n"):
+                src.write_text(raw, encoding="utf-8")
+                with self.subTest(raw=raw), self.assertRaises(ValueError):
+                    nd.add_table(slide, area, root, cfg)
+            self.assertEqual(len(slide.shapes), 0)
+            src.write_text("group\tmass\nA\t0\nB\t\n", encoding="utf-8-sig")
+            table = nd.add_table(slide, area, root, cfg).table
+            self.assertEqual([[c.text for c in row.cells] for row in table.rows],
+                             [["mass", "group"], ["0", "A"], ["", "B"]])
+
     def test_power_prefix(self):
         import evidence as ev
         self.assertEqual(ev.quantities("5 mW and 5 MW"),[("5","mW"),("5","MW")])

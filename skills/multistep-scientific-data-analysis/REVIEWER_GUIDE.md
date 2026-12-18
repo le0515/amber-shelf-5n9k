@@ -1,4 +1,4 @@
-# 多步骤科研数据分析复核指南（v5.0.0）
+# 多步骤科研数据分析复核指南
 
 在技能根目录执行下列命令。它会新建示例目录、生成交付物并运行校验。
 
@@ -26,4 +26,4 @@ python3 -B examples/run_demo.py ../review-04
 
 ## 边界复核
 
-保留 27 条记录，只改变数据库中一个值，检查行数相符、均值冲突。另用含重复键的联表核查独立数据的分母与文件摘要；用多阶段重叠剔除条件核对 `exclusion-ledger.csv` 的 `first_exclusion_step` 与 `all_triggered_exclusion_steps`、`stage-attrition.csv` 与 `deterministic_replay_match`；核查小非零值（如 `0.0004`）在报告与 SVG 图中无 `0.00` 误舍入及重名组消歧与 `claim-provenance.csv` 字符偏移一致。
+保留 27 条记录，只改变数据库中一个值，检查行数相符、均值冲突。另用含重复键的联表核查独立数据的分母与文件摘要。

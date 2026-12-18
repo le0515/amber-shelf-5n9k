@@ -117,6 +117,29 @@ class NativeWorkflow(unittest.TestCase):
         self.assertTrue((self.work / "failed-draft" / "final.pptx").is_file())
         self.assertFalse((self.out / "final.pptx").is_file())
 
+    def test_multiple_edits_to_one_object_read_back_as_a_chain(self):
+        import editor
+        spec = copy.deepcopy(self.spec)
+        first = spec["slides"][0]["patches"]
+        first.append(dict(shape_id=first[0]["shape_id"], old="baseline", new="enrollment"))
+        second = spec["slides"][1]["patches"]
+        second.append(dict(shape_id=second[0]["shape_id"], operation="replace_cell",
+                           cell=[2, 1], old="85%", new="86%"))
+        editor.prepare(spec, self.inp)
+        doc = Presentation(str(self.inp / "starting.pptx"))
+        records = editor.build(doc, spec, self.inp, None)
+        buf = io.BytesIO()
+        doc.save(buf)
+        buf.seek(0)
+        saved = Presentation(buf)
+        self.assertEqual(saved.slides[0].shapes[1].text, "Recovery 93.6% at enrollment")
+        self.assertEqual(saved.slides[1].shapes[1].table.cell(2, 1).text, "86%")
+        editor.review(saved, spec, self.inp, records)
+        self.assertTrue(all(rec["reopened_verified"] for rec in records))
+        records[0]["operations"][0]["after"] = "inconsistent intermediate text"
+        editor.review(saved, spec, self.inp, records)
+        self.assertFalse(records[0]["reopened_verified"])
+
     def test_rich_text_table_image_and_chart(self):
         source = self.inp / "starting.pptx"
         digest = hashlib.sha256(source.read_bytes()).hexdigest()

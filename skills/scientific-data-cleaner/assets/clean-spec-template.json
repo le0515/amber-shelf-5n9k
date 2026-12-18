@@ -1,15 +1,17 @@
 {
   "case_id": "DEMO-CLEAN-01",
   "status": "answered",
-  "scope_boundary": "Published aggregate table transcriptions with explicitly injected storage/encoding faults only; not raw experiments. Neither population statistics inference nor imputation of missing/invalid source values is performed.",
-  "executive_summary": "Cleaned published_aggregate.csv (7 raw rows -> 6 cleaned rows; 1 near-duplicate key 's 001' consolidated into 'S-001'): repaired mojibake mu and full-width digits, converted 500 ug/L to 0.5 mg/L, preserved true zero on S-003, tagged -999/<LOD/ND without imputation, and flagged out-of-bounds pH=16.8 on S-006 without silent deletion.",
+  "scope_boundary": "This synthetic example reproduces a published summary table. Each field follows the supplied dictionary.",
+  "executive_summary": "The seven records contain one repeated identifier. Retain the more complete row, convert concentrations to mg/L and flag the pH value of 16.8 for review.",
   "table_rules": [
     {
       "table_rel": "published_aggregate.csv",
       "output_name": "published_aggregate_cleaned.csv",
       "normalize_encoding_and_text": true,
       "column_rename_map": {},
-      "primary_key_columns": ["sample_id"],
+      "primary_key_columns": [
+        "sample_id"
+      ],
       "dedup_policy": {
         "enabled": true,
         "normalize_key": true,
@@ -30,7 +32,10 @@
           "role": "numeric_metric",
           "preserve_true_zero": true,
           "missing_strategy": "tag_only_no_imputation",
-          "sentinel_values": ["-999", "NA"],
+          "sentinel_values": [
+            "-999",
+            "NA"
+          ],
           "target_unit": "mg/L",
           "unit_conversions": {
             "mg/L": 1.0,
@@ -51,7 +56,10 @@
           "role": "numeric_metric",
           "preserve_true_zero": true,
           "missing_strategy": "tag_only_no_imputation",
-          "sentinel_values": ["-999", "NA"],
+          "sentinel_values": [
+            "-999",
+            "NA"
+          ],
           "target_unit": "",
           "unit_conversions": {},
           "significant_digits": 4,
@@ -73,11 +81,10 @@
   ],
   "exceptions": [],
   "uncertainties": [
-    "Published aggregate table transcription only; missing, sentinel (-999), ND, and <LOD values remain empty numeric cells with explicit status tags and are not imputed.",
-    "S-006 pH=16.8 exceeds physical range [0, 14] and is flagged in ph_qc_flag pending source-paper verification."
+    "Missing values and non-detects have separate status codes. S-006 needs a pH check against the source."
   ],
   "change_log": [
-    "Applied declarative rules from data-dictionary.md without modifying /input/, generated cell-level cleaning-audit-log.csv and reproduce_clean.py."
+    "Apply the rules in data-dictionary.md and reconcile source rows with the cleaned table."
   ],
   "contract_fields": {}
 }

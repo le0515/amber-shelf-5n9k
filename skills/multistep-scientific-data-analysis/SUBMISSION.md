@@ -1,4 +1,4 @@
-# 多步骤科研数据分析（v5.0.0）
+# 多步骤科研数据分析（v4.1.3）
 
 ## 好任务
 
@@ -8,17 +8,17 @@
 
 通过 5 阶段确定性编排引擎打通全链路：
 1. **只读摄入与对账**：登记输入 SHA-256、只读 URI 访问 SQLite，支持 `compare_rows` 逐行核对与 `compare_metrics` 指标核对；
-2. **非静默清洗、步骤级剔除台账与派生**：同步输出 `cleaning-ledger.csv`、`row-lineage.csv`、`exclusion-ledger.csv`（区分 `first_exclusion_step` 与 `all_triggered_exclusion_steps` 重叠诱因）、`stage-attrition.csv` 与 `join-audit.json`，并自动校验确定性重放一致性；
-3. **双轨统计、重名组消歧与多重校正**：参数与非参数并行输出，碰撞/截断组名在指标键、报表与图表中确定性消歧，按 `family_id` 统一 Holm 校正；
-4. **出版级矢量与 300-DPI 成图（含非零舍入守卫）**：同步输出可编辑 SVG、300-DPI PNG/PDF 及拼版概览图，小非零值绝不误显为 `0.00`；
-5. **顺序无关 `(group, metric)` 单源回填与逐字段分母溯源**：支持声明式 `report_bindings` 与键序无关行内绑定，逐字段将 `source_table`、`filter_stage`、`n`、`eligible_rows`、`missing_in_field`、`unit` 与字符偏移写入 `metric-provenance.json` 与 `claim-provenance.csv`，对齐任意 `output_contract`。
+2. **非静默清洗、联表与派生**：记录 `cleaning-ledger.csv`、`row-lineage.csv` 与 `join-audit.json`，AST 白名单派生新列，IQR 异常值优先标列并保留敏感性复算；
+3. **双轨统计与多重校正**：参数与非参数并行输出，按 `family_id` 统一 Holm 校正；
+4. **出版级矢量与 300-DPI 成图**：同步输出可编辑 SVG、300-DPI PNG/PDF 及拼版概览图；
+5. **单源回填与契约终验**：报告数字 100% 从 `metrics-registry.json` 通过 `{{id.col.metric:.2f}}` 回填，支持 `contract_fields`/`result_extra`/`file_map` 对齐任意 `output_contract`。
 
 ## 好效果
 
-修复了 v3.4 中软性告警（次要退化分析、列名相似解析、额外单位字段等）误将完整 5 阶段交付降级为 `partial` 的问题，同时保留对空表、清洗故障、零可用分析、未解析占位符和缺失必交件的严格拦截。
+按指定的 Spearman 方法报告主检验结果，允许通过 primary_test 明确覆盖。
 
-[合成示例](examples/minimal-demo/README.md)可在本地复现完整的 5 阶段执行、报告回填与可搬迁复跑验收。
+本地合成用例对比（v4.1.0 与本修订版）
 
-## 边界与验收
+五对单调非线性观测。metrics-registry.json 的主检验 p 从误用的 0.0031090131 改为双侧精确置换 2/120；analysis-samples.csv 回读 spearman 和显式覆盖的 pearson。
 
-只读 SQL 严格拦截写语句；联表右表重复键或过滤列缺失时非阻断隔离受影响分析并写明原因；`verify_delivery.py` 与 `reproduce_pipeline.py` 双重核验交付一致性。
+回归用例为 `test_spearman_alias_preserves_primary_test_and_explicit_override`。在本目录执行 `python -B -m unittest discover -s tests -v` 可复核。以上仅为本地验证，平台固定案例由组织方独立评测。

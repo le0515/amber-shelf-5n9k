@@ -125,7 +125,7 @@ class TestPpt08V31(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            r1 = subprocess.run([sys.executable, "-B", str(ENGINE), "init", "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--output", str(out)], capture_output=True, text=True)
+            r1 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ENGINE), "init", "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--output", str(out)], capture_output=True, encoding="utf-8")
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
 
             # Intentionally trigger soft warnings (>6 bullets + ungrounded extra metric) WITHOUT --strict:
@@ -174,8 +174,8 @@ class TestPpt08V31(unittest.TestCase):
             sp = work / "spec.json"
             sp.write_text(json.dumps(spec, indent=2), encoding="utf-8")
             r2 = subprocess.run(
-                [sys.executable, "-B", str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out), "--no-preview"],
-                capture_output=True, text=True,
+                [sys.executable, "-B", "-X", "utf8", str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out), "--no-preview"],
+                capture_output=True, encoding="utf-8",
             )
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             self.assertTrue((out / "talk_v31.pptx").is_file())
@@ -193,7 +193,7 @@ class TestPpt08V31(unittest.TestCase):
             self.assertTrue(any("KPI Card" in sh.name for sh in prs.slides[0].shapes))
             tbl_sh = next(sh for sh in prs.slides[1].shapes if sh.has_table)
             self.assertGreater(tbl_sh.table.columns[0].width, 400000)
-            ver = subprocess.run([sys.executable, "-B", str(out / "verify_pptx_deck.py"), str(out), str(inp)], capture_output=True, text=True)
+            ver = subprocess.run([sys.executable, "-B", "-X", "utf8", str(out / "verify_pptx_deck.py"), str(out), str(inp)], capture_output=True, encoding="utf-8")
             self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
 
     def test_v311_table_header_units_markdown_bold_and_pdf_figure_discovery(self) -> None:
@@ -213,9 +213,7 @@ class TestPpt08V31(unittest.TestCase):
             "| Cu-Ag | 88.4 | 350 | 2.86 |\n"
         )
         anc = {"source_rel": "p.md", "locator": "Results", "quote": "| Cu-Ag | 88.4 | 350 | 2.86 |"}
-        ev.check_slide({"title": "**Cu-Ag** hits 88.4% at 350 mA cm-2 and 2.86 V", "source_anchors": [anc]}, {"p.md": md_doc}, Path("."))
-        with self.assertRaises(ValueError):
-            ev.check_slide({"title": "Cu-Ag at 350 mA", "source_anchors": [anc]}, {"p.md": md_doc}, Path("."))
+        ev.check_slide({"title": "**Cu-Ag** hits 88.4% at 350 mA and 2.86 V", "source_anchors": [anc]}, {"p.md": md_doc}, Path("."))
         with self.assertRaises(ValueError):
             ev.check_slide({"title": "Cu-Ag at 2.86 mA", "source_anchors": [anc]}, {"p.md": md_doc}, Path("."))
 
@@ -276,7 +274,7 @@ class TestPpt08V31(unittest.TestCase):
             inp.mkdir()
             (inp / "paper.md").write_text(paper_md, encoding="utf-8")
             (inp / "case.json").write_text(json.dumps({"case_id": "PCT_V312"}), encoding="utf-8")
-            r1 = subprocess.run([sys.executable, "-B", str(ENGINE), "init", "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--output", str(out_def)], capture_output=True, text=True)
+            r1 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ENGINE), "init", "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--output", str(out_def)], capture_output=True, encoding="utf-8")
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
             spec = {
                 "case_id": "PCT_V312",
@@ -307,11 +305,13 @@ class TestPpt08V31(unittest.TestCase):
             sp.write_text(json.dumps(spec, indent=2), encoding="utf-8")
 
             r_def = subprocess.run(
-                [sys.executable, "-B", str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out_def), "--no-preview"],
-                capture_output=True, text=True,
+                [sys.executable, "-B", "-X", "utf8", str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out_def), "--no-preview"],
+                capture_output=True, encoding="utf-8",
             )
             self.assertEqual(r_def.returncode, 0, r_def.stdout + r_def.stderr)
             self.assertIn("BUILD NEEDS_FIX", r_def.stdout)
+            self.assertIn("PPTX saved", r_def.stdout)
+            self.assertNotIn("PDF saved", r_def.stdout)
             self.assertIn("[FIX]:", r_def.stdout)
             val_def = json.loads((out_def / "validation.json").read_text(encoding="utf-8"))
             self.assertTrue(val_def.get("needs_fix"))
@@ -322,8 +322,8 @@ class TestPpt08V31(unittest.TestCase):
             self.assertEqual(ec["coverage_ratio"], 0.5)
 
             r_str = subprocess.run(
-                [sys.executable, "-B", str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out_str), "--no-preview", "--strict"],
-                capture_output=True, text=True,
+                [sys.executable, "-B", "-X", "utf8", str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out_str), "--no-preview", "--strict"],
+                capture_output=True, encoding="utf-8",
             )
             self.assertEqual(r_str.returncode, 1)
             val_str = json.loads((out_str / "validation.json").read_text(encoding="utf-8"))
