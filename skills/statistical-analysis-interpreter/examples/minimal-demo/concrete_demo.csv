@@ -1,0 +1,13 @@
+cement_kg_m3,water_kg_m3,age_days,mix_group,strength_mpa
+250,185,28,low_cement,24.5
+260,182,28,low_cement,26.1
+270,180,28,low_cement,27.4
+280,178,28,low_cement,28.9
+340,170,28,mid_cement,36.2
+350,168,28,mid_cement,38.0
+360,166,28,mid_cement,39.5
+370,164,28,mid_cement,41.1
+440,155,28,high_cement,50.4
+450,152,28,high_cement,52.8
+460,150,28,high_cement,54.1
+470,148,28,high_cement,56.0

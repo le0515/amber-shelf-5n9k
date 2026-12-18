@@ -1,0 +1,77 @@
+{
+  "case_id": "DEMO_STATS_01",
+  "study_design": "observational_dataset",
+  "dataset_provenance_notes": "Synthetic mix measurements at a common age of 28 days.",
+  "cleaning_rules": [
+    {
+      "rule_id": "R1",
+      "target": "concrete_demo.csv",
+      "policy": "Use complete observations per analysis. Keep all measured rows and report the IQR sensitivity check.",
+      "rationale": "The table contains one row per illustrative mix. Equal values alone do not identify a repeated record."
+    }
+  ],
+  "analyses": [
+    {
+      "analysis_id": "D",
+      "analysis_type": "descriptive",
+      "source_rel": "concrete_demo.csv",
+      "y_col": "strength_mpa",
+      "reported_n": 12,
+      "units": {
+        "strength_mpa": "MPa",
+        "cement_kg_m3": "kg/m³"
+      },
+      "group_col": "mix_group"
+    },
+    {
+      "analysis_id": "C",
+      "analysis_type": "correlation",
+      "source_rel": "concrete_demo.csv",
+      "y_col": "strength_mpa",
+      "reported_n": 12,
+      "units": {
+        "strength_mpa": "MPa",
+        "cement_kg_m3": "kg/m³"
+      },
+      "x_col": "cement_kg_m3",
+      "primary_test": "pearson",
+      "family_id": "strength"
+    },
+    {
+      "analysis_id": "G",
+      "analysis_type": "multi_group_comparison",
+      "source_rel": "concrete_demo.csv",
+      "y_col": "strength_mpa",
+      "reported_n": 12,
+      "units": {
+        "strength_mpa": "MPa",
+        "cement_kg_m3": "kg/m³"
+      },
+      "group_col": "mix_group",
+      "primary_test": "welch_anova",
+      "family_id": "strength"
+    }
+  ],
+  "interpretations": [
+    {
+      "claim_id": "ID",
+      "analysis_id": "D",
+      "conclusion": "{computed_summary}",
+      "assumptions_and_limits": "Water content also varies across mixes. This illustrative comparison cannot isolate an independent cement effect."
+    },
+    {
+      "claim_id": "IC",
+      "analysis_id": "C",
+      "conclusion": "{computed_summary}",
+      "assumptions_and_limits": "Water content also varies across mixes. This illustrative comparison cannot isolate an independent cement effect."
+    },
+    {
+      "claim_id": "IG",
+      "analysis_id": "G",
+      "conclusion": "{computed_summary}",
+      "assumptions_and_limits": "Water content also varies across mixes. This illustrative comparison cannot isolate an independent cement effect."
+    }
+  ],
+  "exceptions": [],
+  "contract_fields": {}
+}

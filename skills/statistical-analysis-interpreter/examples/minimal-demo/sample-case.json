@@ -1,0 +1,8 @@
+{
+  "case_id": "DEMO_STATS_01",
+  "title": "Illustrative Statistical Analysis Demo",
+  "output_contract": {
+    "required_fields": ["case_id", "status", "statistical_results", "interpretations", "cleaning_rules", "uncertainty"],
+    "status_enum": ["completed", "partial", "failed"]
+  }
+}
