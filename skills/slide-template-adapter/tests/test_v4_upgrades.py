@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Targeted v4.1.0 tests for slide-template-adapter:
+"""Targeted v4.1.1 tests for slide-template-adapter:
 1. Mode A slides:[] full-deck 4:3 -> 16:9 AND narrow-canvas + bannered template migration:
    images stay 0 inches out-of-bounds, banner-safe, master XML unchanged, status == 'completed',
    NO '待复核稿' prefix, zero slide_count_target mismatch.

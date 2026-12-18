@@ -39,3 +39,4 @@ class SnapshotInspection(unittest.TestCase):
     def test_no_normalized_column_alias_collapse(self):
         q=self.compare([('999','4','6')],[('4',6)],cols=('Key','key','Value'))
         self.assertFalse(q['row_multiset_match'])
+

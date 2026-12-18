@@ -1,6 +1,13 @@
 # 本地修订说明
 
-## 4.1.0
+## 5.0.0
+
+- 在 2×2 列联与二分类比较（`categorical_chi2` / `binary_comparison` / `proportion_test`）上新增 Newcombe-Wilson 风险差 95% CI、OR 与双侧 Fisher 精确检验，保证组别反转反对称性。
+- 新增 `paired_sign` 及 `paired_t` 伴生符号检验，同时输出原始配对数 $N$、非平局分母 `n_nonzero` 与精确 Clopper-Pearson Beta 95% CI。
+- 在两样本 Welch $t$、配对 $t$、方差、矩统计、Mann-Whitney $U$ 与置换检验中引入共享精确 Decimal 枢轴中心化，免疫 $10^{11}$–$4\times 10^{15}$ 大常数平移。
+- 新增 $n \le 200$ 非阻断逐单元/整对留一敏感性审计（方向反转、过零及可选 `practical_threshold` 跨越）。
+
+## 4.1.1
 
 - 将因果措辞（`CAUSAL_OVERCLAIM_RE`）与来源措辞（`OVERCLAIM_RE`）正则检查由致命 `errors` 转为 `warnings[]` 与 `uncertainty[]` 提示，避免因自然语言措辞误将完整统计交付降级为 `partial` 或 `FAIL`。
 - 当至少一项主要分析成功估计且无硬故障时，次要不可估计分析记录于 `warnings[]` 与 `unavailable_analyses`，不再误触发 `partial`；缺失必交件、零有效分析或显式 `compare_snapshot` 失配仍诚实标 `partial`。

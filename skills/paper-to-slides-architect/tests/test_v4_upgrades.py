@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Targeted v4.1.0 tests for paper-to-slides-architect:
+"""Targeted v4.1.1 tests for paper-to-slides-architect:
 1. Per-slide decorator isolation (no master wipe or stdlib fallback on single-slide decorator fault).
 2. Non-blocking CI interval & speaker-note consistency audit (status stays 'completed').
 3. PyMuPDF post-render PDF geometry audit (real PDF text/image overlaps, clipping, clean page, no-op fallback).

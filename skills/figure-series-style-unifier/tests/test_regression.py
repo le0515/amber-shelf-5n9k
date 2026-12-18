@@ -82,3 +82,4 @@ class Regression(unittest.TestCase):
             self.assertEqual(m.panel_raster(p,dict(arrows=[a]))["arrows"][0]["direction"],"right")
             with self.assertRaises(ValueError):m.panel_raster(p,dict(arrows=[dict(a,direction="left")]))
             with self.assertRaises(ValueError):m.panel_raster(p,dict(regions=[dict(name="x",box=[0,0,8,8])]))
+

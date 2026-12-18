@@ -1,76 +1,72 @@
 ---
 name: research-data-visualizer
 description: >-
-  Plot scientific data from CSV/TSV, JSON and read-only SQLite. Export editable SVG, PDF and PNG
-  with group sizes, uncertainty, captions, accessibility checks and reproducible plotting code.
+  Publication-grade research data visualization & provenance audit engine for CSV/TSV/JSON
+  tables and read-only SQLite databases (Python 3.9+ with Matplotlib; optional Pillow/SciPy).
+  Features measured glyph-extent title/subtitle/legend/tick layout with post-render zero-clipping
+  ink & collision audit, explicit SD/SE/Student-t CI95 error bars (bar/point_summary/line) with
+  graceful n=1 and zero-dispersion safety plus exact endpoint ledger, 2-18 col WCAG correlation
+  heatmaps with pairwise valid-n ledger (insufficient_n vs constant_variable), real-zero vs
+  empty-cell tracking, SQLite numeric group_order equivalence, editable SVG + PDF + 300-DPI PNG
+  + composite + CVD audit, plot_repro.py, and contract-compliant result.json.
 license: MIT
 metadata:
-  version: "4.1.1"
+  version: "5.0.0"
   compatibility: "Python 3.9+ stdlib core (incl. sqlite3) with Matplotlib (optional Pillow / SciPy)"
 ---
 
-# 科研数据可视化与图注
+# 科研数据可视化与出版级图注引擎（Research Data Visualizer v5.0.0）
 
-只读 `/input`。单案例预算为 64 次请求、900 秒，每条命令的摘要限 40 行。详见[绘图规则](./references/domain-rules.md)。
+> **预算与节奏**：坚持 **2 步轻量闭环（`init` 画像 → 精修 `viz-spec.json` → `build` + `verify`）**，保持 `/input` 只读，stdout 每条命令 ≤ 40 行。详尽参数见 [references/domain-rules.md](./references/domain-rules.md)。
 
-## 一、核对输入
-
-读 `/input/task.md` 和 `case.json`，确认 `case_id`、必交文件、字段及状态枚举。
-
+## 一、只读画像与表结构核对（`init`）
+先并行读取 `/input/task.md` 与 `/input/case.json`（核实 `case_id`、`output_contract.required_files`/`required_fields` 与允许 `status` 枚举），再运行：
 ```bash
 SKILL_DIR="${SKILL_DIR:-/skills/weekly-skill}"
-INPUT="${INPUT:-/input}"
-CASE="${CASE:-$INPUT/case.json}"
-WORK="${WORK:-/app/work}"
-OUT="${OUT:-/app/output}"
+INPUT="${INPUT:-/input}"; CASE="${CASE:-$INPUT/case.json}"
+WORK="${WORK:-/app/work}"; OUT="${OUT:-/app/output}"
 
 python3 -B "$SKILL_DIR/scripts/viz_engine.py" init \
   --case "$CASE" --input "$INPUT" --work "$WORK" --output "$OUT"
-[ -e "$WORK/viz-spec.json" ] || cp "$WORK/viz-spec.starter.json" "$WORK/viz-spec.json"
+cp "$WORK/viz-spec.starter.json" "$WORK/viz-spec.json"
 ```
+精读 `$WORK/corpus-digest.md`（32 KB）与 `$WORK/data-profile.json`，核对 CSV/TSV/JSON 与 SQLite 表名（多表必写 `table_name`）、精确行数、缺失/重复行与分组水平。
 
-核对 `$WORK/corpus-digest.md` 与 `data-profile.json` 的表名、行数、缺失、重复、范围和分组。SQLite 多表输入须写 `table_name`。
-
-## 二、编写最小可执行规格（`$WORK/viz-spec.json`）
-
-基于 starter 精修（参考 [assets/viz-spec-template.json](./assets/viz-spec-template.json)），字段骨架如下：
-
+## 二、编写声明式可视化规格（`$WORK/viz-spec.json`）
+基于 starter 精修（参考 [assets/viz-spec-template.json](./assets/viz-spec-template.json)），最小骨架如下：
 ```json
 {
   "case_id": "<exact case_id from case.json>",
   "status": "answered",
   "scope_boundary": "Visualizations plotted directly from local /input/ snapshots; no fabricated records.",
-  "executive_summary": "Concise overview of plotted variables, effective n, and visual encodings.",
+  "executive_summary": "Concise overview of plotted variables, effective n, error modes, and visual encodings.",
   "cleaning_rules": [{"rule_id": "CL1", "target": "data.csv", "action": "retain_exact_rows_no_imputation"}],
-  "charts": [
-    {
-      "chart_id": "fig01", "basename": "fig01_scatter_ols",
-      "source_rel": "data.csv", "table_name": "", "chart_type": "scatter",
-      "x_col": "dose", "y_col": "signal", "group_col": "group",
-      "title": "Signal vs. Dose by Group", "x_label": "Dose (mg/L)", "y_label": "Signal (V)",
-      "units_note": "mg/L and V", "reported_n": 24, "show_trendline": true,
-      "error_bar_definition": "none", "truncated_baseline": false, "colorblind_safe_palette": true,
-      "selection_rationale": "Scatter with OLS + 95% CI band shows subgroup slope and dispersion.",
-      "rejected_alternatives": "Pie/bar chart rejected for continuous bivariate measurements.",
-      "figure_caption": "Measured signal (V) versus dose (mg/L) across groups (n=24, Okabe-Ito palette)."
-    }
-  ],
-  "exceptions": [],
-  "uncertainties": ["Plotted directly from supplied local snapshot."],
-  "contract_fields": {},
-  "file_map": {}
+  "charts": [{
+    "chart_id": "fig01", "basename": "fig01_group_summary",
+    "source_rel": "data.csv", "table_name": "", "chart_type": "bar_with_error",
+    "x_col": "group", "y_col": "signal", "group_col": "",
+    "title": "Measured Signal by Experimental Group", "subtitle": "Mean with Student-t 95% CI",
+    "x_label": "Group", "y_label": "Signal (V)", "units_note": "V",
+    "reported_n": 24, "error_bar_definition": "ci95",
+    "truncated_baseline": false, "colorblind_safe_palette": true,
+    "selection_rationale": "Zero-baseline bar chart with Student-t 95% CI and exact error ledger.",
+    "rejected_alternatives": "Pie chart rejected for quantitative group comparison.",
+    "figure_caption": "Measured signal (V) across groups with Student-t 95% CI (n=24, Okabe-Ito)."
+  }],
+  "exceptions": [], "uncertainties": ["Plotted directly from supplied local snapshot."],
+  "contract_fields": {}, "file_map": {}
 }
 ```
 
-### 绘图与复核
-1. 按问题选图。`scatter` 可加 OLS 和 95% CI。`bar_with_error` 从 0 起并注明误差定义。`box`、`violin` 可显示原始点和 Kruskal-Wallis/Holm 对照。`line` 支持日期轴、缺失断线和重复测量汇总。另有 `histogram` 与 2–18 列 `heatmap_corr`。
-2. 按列声明 `missing_tokens_by_column`，如 `{"signal":[-999]}`。保留数值和类别 0。双因子空组合记为 `empty_cell`，超过 36 个组合时从 `figure_data_summary.csv` 核对空位。用 `group_order` 明确顺序。
-3. 颜色配合标记、线型或纹理。检查 `figure_composite.png` 和 `$WORK/accessibility_audit.png` 的裁切、遮挡、灰度与色觉可辨性。
-4. 在 `figure-captions.md` 核对单位、有效 n 和分组拟合。对照 `viz-summary-stats.csv`，检查 300 DPI PNG、可编辑 SVG、矢量 PDF 和 `plot_repro.py`。
-5. 损坏输入记入 `exceptions[]`。仅使用实际观测和已完成的核验。
+### 六条出版级可视化与审计红线
+1. **字形实测防裁切与零碰撞审计**：基于 Matplotlib 渲染器 / Pillow 字体度量（缺省时 CJK 感知启发式回退）实测主副标题、坐标轴标题、刻度与图例边界，自动换行并动态扩展边距；出图后执行边界非背景墨迹与碰撞审计（`layout_audit` 写入 `validation.json` 与 `data-provenance-audit.json`，保证 0 越界墨迹像素与 0 标签碰撞）。
+2. **显式 SD / SE / t-CI95 误差线与 `n=1`/零离散安全**：`bar_with_error`、`point_summary`、`line` 均支持 `error_bar_definition`（及别名 `error_bar`）取 `sd`/`se`/`ci95`（精确双侧 Student-t 临界值）/`iqr`/`none`；单观测 `n=1` 优雅绘值且不画伪误差线并记显式说明，零离散组无 NaN 安全标记，全部端点（`mean`/`err_low`/`err_high`/`n`/`error_mode`/`note`）写入 `error_bar_ledger` 与 `figure_data_summary.csv`。
+3. **多变量相关热图配对 `n` 台账**：`heatmap_corr`（2–18 列 WCAG 自动反色）输出精确 `pairwise_n_ledger`，清晰区分缺测配对（`n<3`, `reason="insufficient_n"`）与常量方差列（`r=null`, `reason="constant_variable"`），格内并列标注 `r` 与有效配对数 `n=`。
+4. **实测零与空组合严格分离**：双因子柱图/点汇总图保留实测 `0` 计入有效 `n`，空组合写入 `detail_kind=empty_cell`（≤36 组合逐槽标 `NA`，>36 组合图注指向 `figure_data_summary.csv`）；支持 SQLite 数值型 `group_order`（`"1"`↔`"1.0"`）与 OLS/Kruskal-Wallis-Holm 统计注释。
+5. **双通道无障碍与可复现资产**：Okabe-Ito 配色 + 差异标记/线型/填充纹，导出 300-DPI `.png` + 可编辑 `.svg`（`fonttype='none'`）+ 矢量 `.pdf`（`fonttype=42`）、`figure_composite.png`、四联 CVD 审计 `$WORK/accessibility_audit.png`、`plot_repro.py` 与 `verify_data_viz.py`。
+6. **诚实隔离边界**：损坏文件登记 `exceptions[]`，绝不篡改旧基线或虚构审签批准。
 
 ## 三、渲染出图与独立终验（`build` + `verify`）
-
 ```bash
 python3 -B "$SKILL_DIR/scripts/viz_engine.py" build \
   --spec "$WORK/viz-spec.json" --case "$CASE" --input "$INPUT" \
@@ -79,7 +75,6 @@ python3 -B "$SKILL_DIR/scripts/viz_engine.py" build \
 python3 -B "$OUT/verify_data_viz.py" --output-dir "$OUT" --input-dir "$INPUT" --report "$WORK/viz-verify.json"
 ```
 
-## 四、交付检查
-- 核对 `result.json` 的编号和状态，附加字段写 `contract_fields` 或 `result_extra`。
-- 检查 `figures/` 等必交路径。自定义别名用 `file_map`，例如 `{"fig_main.png":"fig01_scatter_ols.png"}`。
-- 查 `validation.json` 的 `passed`。逐项处理 `[FIX]`，修正规格后重跑。保留不影响有效交付的警告。
+## 四、`output_contract` 合规清单
+- **精确契约对齐**：`result.json` 自动锁定 `$CASE` 的 `case_id` 与允许 `status` 枚举；额外 `required_fields` 写入 `contract_fields`（或 `result_extra`）；契约含 `figures/` 或 `accessibility_audit.json` 时自动镜像，自定义路径用 `file_map` 映射。
+- **软告警不降级**：已成功出图且契约合规时，`validation.json` 显式写入 `"passed": true`，软 `WARN` 留在 `warnings[]` 绝不误将 `result.json["status"]` 降级为 `partial`。

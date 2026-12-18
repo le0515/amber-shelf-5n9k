@@ -1,6 +1,6 @@
-# Research Data Visualizer (`research-data-visualizer` v4.1.1)
+# Research Data Visualizer (`research-data-visualizer` v5.0.0)
 
-Lightweight publication-grade research data visualization engine (Python 3.9+ stdlib core + Matplotlib; optional Pillow/SciPy) supporting CSV/TSV/JSON tables and read-only SQLite databases. Generates colorblind-safe editable SVG, vector PDF, 300-DPI PNG, multi-panel composite figures, grayscale/CVD accessibility audits, `figure_data_summary.csv` (including `detail_kind=empty_cell`), standalone captions, `plot_repro.py`, and `verify_data_viz.py`.
+Lightweight publication-grade research data visualization & provenance audit engine (Python 3.9+ stdlib core + Matplotlib; optional Pillow/SciPy) supporting CSV/TSV/JSON tables and read-only SQLite databases. Features measured glyph-extent title/subtitle/legend/tick layout with post-render border-ink & collision auditing (`layout_audit`), explicit SD/SE/Student-t CI95 error bars across `bar_with_error`/`point_summary`/`line` with graceful `n=1` & zero-dispersion safety and exact endpoint ledger (`error_bar_ledger`), 2–18 column WCAG correlation heatmaps with pairwise valid-`n` ledger (`insufficient_n` vs `constant_variable`), real-zero vs empty-cell tracking, colorblind-safe editable SVG/PDF/300-DPI PNG/composite export, grayscale/CVD audits, standalone captions, `plot_repro.py`, and `verify_data_viz.py`.
 
 ## Quick Start
 
@@ -28,7 +28,3 @@ python3 -B /tmp/viz_out/verify_data_viz.py --output-dir /tmp/viz_out --input-dir
 python3 -B -m unittest discover -s tests -v
 python3 -B benchmarks/run_ablation.py
 ```
-
-## 4.1.1
-
-各图型统一按列处理缺失码并保留零值类别。热图复用已解析数据，散点图注分组列出样本量和拟合结果。

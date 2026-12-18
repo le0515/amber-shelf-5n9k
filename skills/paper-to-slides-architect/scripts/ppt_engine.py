@@ -1,6 +1,31 @@
 #!/usr/bin/env python3
-"""Inventory source evidence, build editable slides and check the saved deck.
-When available, use LibreOffice and PyMuPDF to inspect rendered geometry."""
+"""Academic Presentation Generation, Template Adaptation & Local Editing Engine (v5.0.0).
+
+Zero-dependency Python 3.9+ stdlib core (native PPTX/DOCX/PDF/MD/CSV inventory + valid OpenXML
+`.pptx` fallback) with automatic `python-pptx` master/layout-preserving deck building & localized
+editing plus optional headless LibreOffice PDF + per-slide PNG visual-inspection rendering:
+  1. `init`: Profiles 100pct of `/input/` sources (research papers PDF/MD/TXT/TeX/DOCX/JSON,
+     data tables CSV/TSV, image figures PNG/JPG/SVG, and template/starting `.pptx` master layouts,
+     placeholders, slide dimensions, and existing slide text/notes); emits 32 KB `corpus-digest.md`,
+     `pptx-inventory.json`, `inputs-inventory.csv`, prefilled `deck-spec.starter.json`, and an honest
+     `partial` checkpoint.
+  2. `build`: Builds or locally edits an openable `.pptx` deck (`from_template` or `edit_existing`)
+     while enforcing 10 deterministic academic-presentation guardrails:
+     (1) Fixed audience, time budget, and exact `slide_count_target` compliance,
+     (2) Anti-wall-of-text readability check (`<= 6` bullets and `<= 140` words / `<= 280` CJK chars per slide),
+     (3) Verbatim source-anchor quote grounding (`snap_quote_5level`) & numeric-token preservation on slides,
+     (4) Mandatory `narrative_role`, `speaker_notes`, and `source_anchors[]` for every slide,
+     (5) Real `/input/` image asset binding (blocks placeholder-image strings and missing files),
+     (6) Master/layout preservation when opening `/input/` template or starting `.pptx` (`python-pptx`)
+         plus slide-level before/after diff ledger (`slide-diff-ledger.json`),
+     (7) Openable `.pptx` ZIP/XML structural verification (`ppt/presentation.xml` + all `slide*.xml`),
+     (8) Optional headless LibreOffice PDF + per-slide PNG rendering for visual overflow/clipping QA,
+     (9) Clause-level honesty guard (blocks claiming technical file checks certify scientific quality
+         or fabricating unseen experimental data),
+     (10) Standalone `verify_pptx_deck.py`, `slide-plan-table.csv`, `speaker-notes.md`,
+          `slide-diff-ledger.json`, `input-provenance-audit.json`, `operations-log.json`,
+          `result.json`, and `validation.json`.
+"""
 
 from __future__ import annotations
 
@@ -46,7 +71,7 @@ from core_guardrails import (
 
 import native_deck as native
 import evidence
-ENGINE_VERSION = "4.1.1"
+ENGINE_VERSION = "5.0.0"
 DEFAULT_PPTX_NAME = "academic-presentation.pptx"
 
 
@@ -188,21 +213,27 @@ def _discover_pdf_figures(path: pathlib.Path, source_rel: str, max_figs: int = 1
     so the agent can directly issue verified `pdf_crop` specs without guessing coordinates."""
     figs: list[dict[str, Any]] = []
     try:
-        pdf = native._load_pymupdf()
-        if pdf is None:
-            return []
-        with pdf.open(str(path)) as doc:
+        with contextlib.redirect_stdout(sys.stderr):
+            try:
+                import pymupdf as _pdf_mod  # type: ignore
+            except ImportError:
+                import fitz as _pdf_mod  # type: ignore
+        with _pdf_mod.open(str(path)) as doc:
             if getattr(doc, "is_encrypted", False):
                 return []
             for pno, pg in enumerate(doc, 1):
-                # Image and text boxes use source coordinates, pixmap clips use page view.
-                pr = pg.rect * pg.derotation_matrix
+                if pg.rotation:
+                    continue
+                pr = pg.rect
                 seen_rects: list[Any] = []
-                for im in pg.get_image_info():
-                    ir = pdf.Rect(im["bbox"]) & pr
-                    if ir.is_empty or ir.width < 80 or ir.height < 65:
-                        continue
-                    if not any(max(abs(a - b) for a, b in zip(ir, s)) < 8 for s in seen_rects):
+                for im in pg.get_images(full=True):
+                    xref = im[0]
+                    for r in pg.get_image_rects(xref):
+                        ir = r & pr
+                        if ir.is_empty or ir.width < 80 or ir.height < 65:
+                            continue
+                        if any(abs(ir.x0 - s.x0) < 8 and abs(ir.y0 - s.y0) < 8 and abs(ir.x1 - s.x1) < 8 and abs(ir.y1 - s.y1) < 8 for s in seen_rects):
+                            continue
                         seen_rects.append(ir)
                 if not seen_rects:
                     continue
@@ -217,18 +248,17 @@ def _discover_pdf_figures(path: pathlib.Path, source_rel: str, max_figs: int = 1
                             if dist < best_dist and dist < 120:
                                 best_dist = dist
                                 nearby = txt[:140]
-                    shown = (ir * pg.rotation_matrix) & pg.rect
                     figs.append({
                         "source_rel": source_rel,
                         "page": pno,
-                        "rect_pt": list(shown),
-                        "size_pt": [round(shown.width, 1), round(shown.height, 1)],
+                        "rect_pt": [round(float(ir.x0), 1), round(float(ir.y0), 1), round(float(ir.x1), 1), round(float(ir.y1), 1)],
+                        "size_pt": [round(float(ir.width), 1), round(float(ir.height), 1)],
                         "nearby_caption": nearby,
                     })
                     if len(figs) >= max_figs:
                         return figs
     except Exception:
-        return figs
+        return []
     return figs
 
 
@@ -534,6 +564,9 @@ def audit_deck(path,spec,inp,preview):
                     native.pdf_check(pg, audit["pages"][n], n + 1, issues)
                     geo_warns = native.audit_pdf_page_geometry(pg, audit["pages"][n], n + 1)
                     audit["pdf_geometry_warnings"].extend(geo_warns)
+                    if n < len(doc.slides):
+                        bar_warns = native.audit_pdf_chart_bar_orientation(pg, doc.slides[n], audit["pages"][n], n + 1)
+                        audit["pdf_geometry_warnings"].extend(bar_warns)
                     audit["pages"][n]["pdf_text_length"] = len(pg.get_text().strip())
                     if pg.get_pixmap(matrix=pdf.Matrix(0.4, 0.4)).is_unicolor:
                         issues.append(f"p{n+1}: single-color PDF page")
@@ -1291,6 +1324,10 @@ def cmd_build(args: argparse.Namespace) -> int:
             if ci_warns:
                 rec["ci_notes_warnings"] = ci_warns
                 warnings.extend(ci_warns)
+            q_audit = evidence.audit_slide_quantities(sl, rec.get("anchors", []))
+            if q_audit.get("tokens") or q_audit.get("advisories"):
+                rec["quantity_audit"] = q_audit
+                warnings.extend(q_audit.get("advisories") or [])
             ledger.append(rec)
             slides_grounded += 1
             slides_strict_verified += 1
@@ -1308,9 +1345,14 @@ def cmd_build(args: argparse.Namespace) -> int:
             ci_warns = evidence.audit_ci_and_notes_consistency(sl, fb_spans)
             if ci_warns:
                 warnings.extend(ci_warns)
+            q_audit = evidence.audit_slide_quantities(sl, fb_spans)
+            if q_audit.get("advisories"):
+                warnings.extend(q_audit["advisories"])
             rec_fb = {"slide": snum, "anchors": fb_spans, "metrics": [], "links": [], "warning": str(exc)}
             if ci_warns:
                 rec_fb["ci_notes_warnings"] = ci_warns
+            if q_audit.get("tokens") or q_audit.get("advisories"):
+                rec_fb["quantity_audit"] = q_audit
             ledger.append(rec_fb)
     write_json_lf(output_dir / "claim-source-map.json", ledger)
     answer_text = ""

@@ -12,10 +12,10 @@
 |---|---|
 | `descriptive` | `y_col`，可按 `group_col` 看分布，同时看均值、标准差、中位数和有效数 |
 | `two_group_comparison` | `group_col`、`group_a`、`group_b`、`y_col`，差值方向为 A 减 B，选 `welch_t` 或 `mann_whitney_u` |
-| `paired_t` | 宽表后测 `y_col` 减前测 `x_col`，长表按对象匹配。置信区间对应配对差均值 |
+| `paired_t` / `paired_sign` | 宽表后测 `y_col` 减前测 `x_col`，长表按对象匹配；采用精确 Decimal 差分防相消，同步报告配对 $t$ 区间与配对符号检验（原始 $N$、非平局分母 `n_nonzero` 及精确 Clopper-Pearson Beta 95% CI） |
 | `multi_group_comparison` | `group_col`、`y_col`，可选 `welch_anova`、`one_way_anova` 或 `kruskal_wallis`。先看总体，再看校正后的两两比较 |
 | `correlation` | `x_col`、`y_col`，线性关系用 `pearson`，单调关系用 `spearman` |
-| `categorical_chi2` | `row_col`、`col_col` 或 `x_col`、`y_col`。检查频数、期望频数及稀疏 2×2 表的 Fisher 结果 |
+| `categorical_chi2` / `binary_comparison` / `proportion_test` | `row_col`/`col_col` 或 `x_col`/`y_col`，可选 `group_a`/`group_b`/`event_level`。2×2 表自动报告 Newcombe-Wilson 风险差 95% CI、OR 与双侧 Fisher 精确检验 |
 | `ols_regression` | `x_cols`、`y_col`，解释原单位系数、区间、HC3 标准误、共线性与残差诊断 |
 | `sql_query` | 明确 `source_rel` 与只读 `sql`。结果行数与原始数据量分开解释 |
 

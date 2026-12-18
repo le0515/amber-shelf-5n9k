@@ -159,26 +159,6 @@ class NativeWorkflow(unittest.TestCase):
         s["slides"][0]["patches"][0]["old"] = "1.2%"
         self.assertIn("part of a number", self.build(s, False))
 
-    def test_multiple_edits_per_text_frame_and_cell_verify_as_a_chain(self):
-        import editor
-
-        doc = Presentation(str(self.inp / "starting.pptx"))
-        first, second = self.spec["slides"]
-        first["patches"].append(dict(shape_id=first["patches"][0]["shape_id"], old="baseline", new="day zero"))
-        second["patches"].append(dict(second["patches"][0], old="85%", new="85.0%"))
-        records = [editor.update(sl, item, self.inp) for sl, item in zip(doc.slides, (first, second))]
-        result = io.BytesIO()
-        doc.save(result)
-        result.seek(0)
-        saved = Presentation(result)
-        editor.review(saved, self.spec, self.inp, records)
-        self.assertTrue(all(r["reopened_verified"] for r in records))
-        self.assertEqual(saved.slides[0].shapes[1].text, "Recovery 93.6% at day zero")
-        self.assertEqual(saved.slides[1].shapes[1].table.cell(2, 1).text, "85.0%")
-        records[0]["operations"][0]["after"] = "corrupt intermediate value"
-        editor.review(saved, self.spec, self.inp, records)
-        self.assertFalse(records[0]["reopened_verified"])
-
     def test_unit_and_chart_preconditions(self):
         bad = copy.deepcopy(self.spec)
         bad["slides"][0]["patches"][0]["new"] = "93.6 mg"

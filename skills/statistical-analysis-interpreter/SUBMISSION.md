@@ -1,4 +1,4 @@
-# 科研统计分析与结果解读（v4.1.1）
+# 科研统计分析与结果解读（v5.0.0）
 
 ## 好任务
 
@@ -6,7 +6,7 @@
 
 ## 好作品
 
-基于 CSV/TSV/JSON 与只读 SQLite 自动完成 Shapiro-Wilk 正态性、Levene 方差齐性及 Breusch-Pagan 异方差诊断，双轨报告参数与非参数检验、效应量（Hedges' $g$/Cohen's $d$/rank-biserial $r$/Cramér's $V$/$R^2$）及 95% 置信区间、Holm-Bonferroni 与 Benjamini-Hochberg 多重比较校正、以及 IQR 异常值敏感性复算。
+基于 CSV/TSV/JSON 与只读 SQLite 自动完成 Shapiro-Wilk 正态性、Levene 方差齐性及 Breusch-Pagan 异方差诊断，提供免疫 $10^{11}$–$4\times 10^{15}$ 大常数平移的共享 Decimal 枢轴统计引擎，双轨报告参数与非参数检验、2×2 Newcombe-Wilson 风险差 95% CI、配对符号检验非平局分母 `n_nonzero` Clopper-Pearson Beta 95% CI、效应量（Hedges' $g$/Cohen's $d$/rank-biserial $r$/Cramér's $V$/$R^2$）与 95% 置信区间、Holm-Bonferroni 与 Benjamini-Hochberg 多重比较校正，以及 IQR 与 $n\le 200$ 逐单元/整对留一敏感性审计。
 
 - 对照 `sample-accounting.csv` 核对源行数、剔除行、缺失字段与独立分析单元。
 - 阅读 `statistical-report.md`、`statistical-results.csv` 与 `statistical-assumptions-and-sensitivity.csv`，核实效应量、区间与原始/校正 $p$ 值。

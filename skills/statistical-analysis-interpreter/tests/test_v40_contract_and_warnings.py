@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v4.1.0 regression tests: advisory causal/overclaim wording & secondary unavailable analysis do not force partial; custom output_contract works."""
+"""v4.1.1 regression tests: advisory causal/overclaim wording & secondary unavailable analysis do not force partial; custom output_contract works."""
 from __future__ import annotations
 
 import sys

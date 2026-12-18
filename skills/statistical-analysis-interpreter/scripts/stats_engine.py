@@ -8,12 +8,13 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
-from importlib.util import find_spec
 import csv
 import datetime
+from decimal import Decimal, InvalidOperation
 import hashlib
 import html
 import io
+import itertools
 import json
 import math
 import pathlib
@@ -42,7 +43,7 @@ from core_guardrails import (
     write_text_lf,
 )
 
-ENGINE_VERSION = "4.1.1"
+ENGINE_VERSION = "5.0.0"
 
 SKIP_META = {"case.json", "sample-case.json", "task.md", "readme.md"}
 TEXT_EXTS = {".md", ".txt", ".json", ".jsonl", ".yaml", ".yml"}
@@ -52,11 +53,14 @@ DB_EXTS = {".db", ".sqlite", ".sqlite3"}
 VALID_ANALYSIS_TYPES = {
     "descriptive",
     "paired_t",
+    "paired_sign",
     "two_group_comparison",
     "multi_group_comparison",
     "correlation",
     "ols_regression",
     "categorical_chi2",
+    "binary_comparison",
+    "proportion_test",
     "sql_query",
 }
 
@@ -121,6 +125,267 @@ def _to_float(val: Any) -> float | None:
         return v if math.isfinite(v) else None
     except ValueError:
         return None
+
+
+def _to_decimal(val: Any) -> Decimal | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, Decimal):
+        return val if val.is_finite() else None
+    s = str(val).strip()
+    if "_" in s:
+        return None
+    if "," in s:
+        if not re.fullmatch(r"[+\-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:[Ee][+\-]?\d+)?", s):
+            return None
+        s = s.replace(",", "")
+    if not s or s.lower() in ("na", "nan", "null", "none", "n/a", "?"):
+        return None
+    try:
+        v = float(s)
+        if v == 0.0 and any(c in "123456789" for c in s.lower().split("e")[0]):
+            return None
+        if not math.isfinite(v):
+            return None
+        d = Decimal(s)
+        return d if d.is_finite() else None
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _beta_ppf(q: float, a: float, b: float) -> float:
+    """Exact Beta quantile (SciPy when available, else 110-step bisection on _betainc)."""
+    if q <= 0.0:
+        return 0.0
+    if q >= 1.0:
+        return 1.0
+    sp = try_import_optional("scipy.stats")
+    if sp is not None:
+        try:
+            v = float(sp.beta.ppf(q, a, b))
+            if math.isfinite(v):
+                return max(0.0, min(1.0, v))
+        except Exception:
+            pass
+    lo, hi = 0.0, 1.0
+    for _ in range(110):
+        mid = 0.5 * (lo + hi)
+        if mid == lo or mid == hi:
+            break
+        if _betainc(a, b, mid) < q:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _wilson_score_bounds(k: int, n: int, z: float) -> tuple[float, float]:
+    p = k / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n) / denom
+    return (0.0 if k == 0 else max(0.0, center - half), 1.0 if k == n else min(1.0, center + half))
+
+
+def _newcombe_risk_diff_ci(k1: int, n1: int, k2: int, n2: int, conf: float = 0.95) -> dict[str, Any]:
+    """Newcombe (Method 10) hybrid Wilson 95% CI for risk difference p1 - p2; symmetric under group reversal."""
+    z = -statistics.NormalDist().inv_cdf(0.5 * (1.0 - conf))
+    p1, p2 = k1 / n1, k2 / n2
+    lo1, hi1 = _wilson_score_bounds(k1, n1, z)
+    lo2, hi2 = _wilson_score_bounds(k2, n2, z)
+    rd = p1 - p2
+    rd_lo = max(-1.0, rd - math.hypot(p1 - lo1, hi2 - p2))
+    rd_hi = min(1.0, rd + math.hypot(hi1 - p1, p2 - lo2))
+    a, b, c, d = k1, n1 - k1, k2, n2 - k2
+    odds_ratio = (a * d) / (b * c) if (b > 0 and c > 0) else None
+    p_fisher = _fisher_tail([[a, b], [c, d]])
+    return {
+        "risk_a": p1,
+        "risk_b": p2,
+        "risk_diff": rd,
+        "ci95": [rd_lo, rd_hi],
+        "confidence": conf,
+        "ci_method": "Newcombe-Wilson (no continuity correction)",
+        "wilson_ci_a": [lo1, hi1],
+        "wilson_ci_b": [lo2, hi2],
+        "odds_ratio": odds_ratio,
+        "fisher_p_value": p_fisher,
+    }
+
+
+def _paired_sign_exact_ci(diffs: list[float] | list[Decimal], conf: float = 0.95) -> dict[str, Any]:
+    """Exact paired sign test reporting raw paired N and non-tie denominator n_nonzero with Clopper-Pearson Beta CI."""
+    n_raw = len(diffs)
+    n_pos = sum(1 for d in diffs if d > 0)
+    n_neg = sum(1 for d in diffs if d < 0)
+    n_ties = n_raw - n_pos - n_neg
+    n_nonzero = n_pos + n_neg
+    if n_nonzero == 0:
+        return {
+            "n_pairs": n_raw,
+            "n_nonzero": 0,
+            "n_ties": n_ties,
+            "n_positive": 0,
+            "n_negative": 0,
+            "positive_proportion": None,
+            "clopper_pearson_ci95_proportion": None,
+            "direction_balance": None,
+            "clopper_pearson_ci95_balance": None,
+            "p_value": 1.0,
+            "status": "all_ties",
+        }
+    alpha_half = 0.5 * (1.0 - conf)
+    p_pos = n_pos / n_nonzero
+    p_lo = 0.0 if n_pos == 0 else _beta_ppf(alpha_half, float(n_pos), float(n_neg + 1))
+    p_hi = 1.0 if n_neg == 0 else (1.0 - _beta_ppf(alpha_half, float(n_neg), float(n_pos + 1)))
+    k_min = min(n_pos, n_neg)
+    sp = try_import_optional("scipy.stats")
+    if n_nonzero <= 1020:
+        tail_prob = sum(math.comb(n_nonzero, j) for j in range(k_min + 1)) / float(1 << n_nonzero)
+        p_val = min(1.0, 2.0 * tail_prob)
+    elif sp is not None and hasattr(sp, "binomtest"):
+        p_val = float(sp.binomtest(n_pos, n_nonzero, 0.5).pvalue)
+    else:
+        z_s = (abs(n_pos - 0.5 * n_nonzero) - 0.5) / math.sqrt(0.25 * n_nonzero)
+        p_val = _norm_sf_two_sided(max(0.0, z_s))
+    return {
+        "n_pairs": n_raw,
+        "n_nonzero": n_nonzero,
+        "n_ties": n_ties,
+        "n_positive": n_pos,
+        "n_negative": n_neg,
+        "positive_proportion": p_pos,
+        "clopper_pearson_ci95_proportion": [p_lo, p_hi],
+        "direction_balance": 2.0 * p_pos - 1.0,
+        "clopper_pearson_ci95_balance": [2.0 * p_lo - 1.0, 2.0 * p_hi - 1.0],
+        "ci_method": "Clopper-Pearson exact Beta",
+        "confidence": conf,
+        "p_value": p_val,
+        "status": "ok",
+    }
+
+
+def _pivot_center_pair(
+    xa_raw: list[float] | list[Decimal],
+    xb_raw: list[float] | list[Decimal],
+) -> tuple[float, list[float], list[float]]:
+    """Subtract a shared order-invariant pivot (exact Decimal when given Decimals) so shifts of 1e11..4e15 cause zero cancellation."""
+    if xa_raw and isinstance(xa_raw[0], Decimal) and xb_raw and isinstance(xb_raw[0], Decimal):
+        pivot_d = min(min(xa_raw), min(xb_raw))
+        sa = [float(v - pivot_d) for v in xa_raw]
+        sb = [float(v - pivot_d) for v in xb_raw]
+        if all(math.isfinite(x) for x in sa) and all(math.isfinite(x) for x in sb):
+            return float(pivot_d), sa, sb
+        return 0.0, [float(v) for v in xa_raw], [float(v) for v in xb_raw]
+    vals_all = [float(v) for v in xa_raw] + [float(v) for v in xb_raw]
+    pivot_f = min(vals_all) if vals_all else 0.0
+    sa = [float(v) - pivot_f for v in xa_raw]
+    sb = [float(v) - pivot_f for v in xb_raw]
+    if all(math.isfinite(x) for x in sa) and all(math.isfinite(x) for x in sb):
+        return pivot_f, sa, sb
+    return 0.0, [float(v) for v in xa_raw], [float(v) for v in xb_raw]
+
+
+def _permutation_two_sample_shifted(
+    xa_raw: list[float] | list[Decimal],
+    xb_raw: list[float] | list[Decimal],
+    n_perm: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Shift-invariant two-sample mean-difference permutation test (exact when comb(N,k)<=20000, else Monte Carlo)."""
+    _, sa, sb = _pivot_center_pair(xa_raw, xb_raw)
+    na, nb = len(sa), len(sb)
+    if na < 1 or nb < 1:
+        return {"method": "unavailable", "p_value": None}
+    pooled = sorted(sa + sb)
+    total_n = na + nb
+    k = min(na, nb)
+    sum_all = math.fsum(pooled)
+    obs = abs(statistics.fmean(sa) - statistics.fmean(sb))
+    tol = 1e-12 * max(1.0, abs(obs))
+    ways = math.comb(total_n, k)
+    if ways <= 20000:
+        extreme = 0
+        for comb in itertools.combinations(pooled, k):
+            s1 = math.fsum(comb)
+            s2 = sum_all - s1
+            diff = abs(s1 / k - s2 / (total_n - k))
+            if diff >= obs - tol:
+                extreme += 1
+        return {
+            "method": "exact_enumeration",
+            "permutations": ways,
+            "extreme_count": extreme,
+            "p_value": extreme / ways,
+        }
+    rng = random.Random(seed)
+    extreme = 0
+    for _ in range(n_perm):
+        pick = rng.sample(pooled, k)
+        s1 = math.fsum(pick)
+        s2 = sum_all - s1
+        if abs(s1 / k - s2 / (total_n - k)) >= obs - tol:
+            extreme += 1
+    return {
+        "method": "monte_carlo",
+        "permutations": n_perm,
+        "extreme_count": extreme,
+        "p_value": (extreme + 1) / (n_perm + 1),
+    }
+
+
+def _loo_sign(v: float, eps: float = 1e-15) -> int:
+    if abs(v) <= eps:
+        return 0
+    return 1 if v > 0 else -1
+
+
+def _leave_one_unit_out_summary(
+    unit_kind: str,
+    base_effect: float,
+    trial_effects: list[tuple[str, float | None]],
+    practical_threshold: float | None = None,
+) -> dict[str, Any]:
+    """Compact strictly non-blocking leave-one-unit-out (or whole-pair) sensitivity summary."""
+    defined: list[tuple[str, float, float]] = []
+    dir_flips = 0
+    zero_cross = 0
+    thresh_cross = 0
+    base_sgn = _loo_sign(base_effect)
+    base_above = (abs(base_effect) >= practical_threshold) if practical_threshold is not None else None
+    for uid, eff in trial_effects:
+        if eff is None or not math.isfinite(eff):
+            continue
+        chg = abs(eff - base_effect)
+        defined.append((uid, eff, chg))
+        sgn = _loo_sign(eff)
+        if base_sgn != 0 and sgn == -base_sgn:
+            dir_flips += 1
+            zero_cross += 1
+        elif (base_sgn != 0 and sgn == 0) or (base_sgn == 0 and sgn != 0):
+            zero_cross += 1
+        if practical_threshold is not None and base_above is not None:
+            if (abs(eff) >= practical_threshold) != base_above:
+                thresh_cross += 1
+    max_chg = max((x[2] for x in defined), default=0.0)
+    top_ids = [x[0] for x in defined if abs(x[2] - max_chg) <= 1e-12 * max(1.0, max_chg)][:5]
+    return {
+        "unit_kind": unit_kind,
+        "n_units_tested": len(trial_effects),
+        "n_defined": len(defined),
+        "n_undefined": len(trial_effects) - len(defined),
+        "base_effect": base_effect,
+        "min_effect_without": min((x[1] for x in defined), default=None),
+        "max_effect_without": max((x[1] for x in defined), default=None),
+        "max_abs_change": max_chg if defined else None,
+        "most_influential_units": top_ids,
+        "direction_flips_count": dir_flips,
+        "zero_crossings_count": zero_cross,
+        "practical_threshold": practical_threshold,
+        "threshold_crossings_count": thresh_cross if practical_threshold is not None else None,
+        "robust_direction": (dir_flips == 0 and zero_cross == 0),
+    }
 
 
 # ---------- Pure-stdlib high-precision special functions (fallback when scipy absent) ----------
@@ -322,24 +587,40 @@ def _stable_r(xs, ys):
     return min(1.0, max(-1.0, math.fsum(x * y for x, y in zip(a, b))))
 
 
-def _moments(vals: list[float]) -> dict[str, Any]:
+def _moments(vals: list[float], dec_vals: list[Decimal] | None = None) -> dict[str, Any]:
     n = len(vals)
     if n == 0:
         return {"n": 0}
     sv = sorted(vals)
     q1, med, q3 = _quantiles(sv)
     iqr = q3 - q1
-    mean = statistics.fmean(vals)
-    sd = statistics.stdev(vals) if n > 1 else 0.0
+    use_dec = False
+    if dec_vals is not None and len(dec_vals) == n:
+        piv_d = min(dec_vals)
+        centered = [float(v - piv_d) for v in dec_vals]
+        if all(math.isfinite(x) for x in centered):
+            use_dec = True
+            sc = sorted(centered)
+            q1_c, med_c, q3_c = _quantiles(sc)
+            iqr = q3_c - q1_c
+            c_mean = statistics.fmean(centered)
+            mean = float(piv_d) + c_mean
+            sd = statistics.stdev(centered) if n > 1 else 0.0
+            diffs = [x - c_mean for x in centered]
+            outliers = sum(1 for v in centered if v < q1_c - 1.5 * iqr or v > q3_c + 1.5 * iqr)
+    if not use_dec:
+        mean = statistics.fmean(vals)
+        sd = statistics.stdev(vals) if n > 1 else 0.0
+        diffs = [x - mean for x in vals]
+        outliers = sum(1 for v in vals if v < q1 - 1.5 * iqr or v > q3 + 1.5 * iqr)
     se = sd / math.sqrt(n) if n > 1 else 0.0
     t_crit = _t_crit_95(n - 1) if n > 1 else 0.0
     ci_lo = mean - t_crit * se
     ci_hi = mean + t_crit * se
-    outliers = sum(1 for v in vals if v < q1 - 1.5 * iqr or v > q3 + 1.5 * iqr)
     skew = 0.0
     kurt = 0.0
     if n >= 3 and sd > 0:
-        z = [(x - mean) / sd for x in vals]
+        z = [d / sd for d in diffs]
         m2 = math.fsum(x * x for x in z) / n
         skew = math.fsum(x**3 for x in z) / n / (m2**1.5) if m2 else 0
         kurt = math.fsum(x**4 for x in z) / n / (m2 * m2) - 3 if m2 else 0
@@ -392,31 +673,6 @@ def _average_ranks(vals: list[float]) -> tuple[list[float], float]:
             ranks[order[k]] = avg_rank
         i = j + 1
     return ranks, tie_sum
-
-
-def _signed_rank(diff):
-    """Two-sided Wilcoxon sensitivity test, conditional on nonzero absolute ranks."""
-    d = [v for v in diff if v != 0]
-    n = len(d)
-    result = dict(n_nonzero=n, zero_count=len(diff) - n, statistic=None, p_value=None, method="no_nonzero_pairs")
-    if not n:
-        return result
-    # Doubled midranks let ties retain their exact weights in integer subset sums.
-    ranks, _ = _average_ranks([abs(v) for v in d])
-    weights = [int(2 * r) for r in ranks]
-    pos = sum(w for w, v in zip(weights, d) if v > 0)
-    tail = min(pos, sum(weights) - pos)
-    if n <= 64:
-        counts = [1] + [0] * tail
-        for w in weights:
-            for k in range(tail, w - 1, -1):
-                counts[k] += counts[k - w]
-        p = min(1.0, 2 * sum(counts) / (1 << n))
-        method = "exact_sign_flip"
-    else:
-        p = _norm_sf_two_sided((sum(weights) - 2 * tail) / math.sqrt(sum(w*w for w in weights)))
-        method = "normal_tie_adjusted"
-    return dict(result, statistic=tail / 2, p_value=p, method=method)
 
 
 def _solve_linear_system(A: list[list[float]], b: list[float]) -> list[float] | None:
@@ -1107,6 +1363,7 @@ def _calculate(
             "group_col",
             "row_col",
             "col_col",
+            "outcome_col",
             "pair_id",
             "condition_col",
             "unit_id",
@@ -1119,9 +1376,10 @@ def _calculate(
     for col in fields:
         markers = token_set(overrides[col]) if col in overrides else tokens
         numeric_markers = {_to_float(t) for t in markers} - {None}
-        numeric = (atype != "categorical_chi2" and col != spec_item.get("group_col")) or (
-            atype in {"correlation", "ols_regression", "paired_t"}
-        )
+        numeric = (
+            atype not in {"categorical_chi2", "binary_comparison", "proportion_test"}
+            and col != spec_item.get("group_col")
+        ) or (atype in {"correlation", "ols_regression", "paired_t", "paired_sign"})
         if col in {spec_item.get(k) for k in ("pair_id", "unit_id", "condition_col")}:
             numeric = False
         count = invalid = 0
@@ -1159,14 +1417,14 @@ def _calculate(
             missing=len(rows) - len(ids),
             repeats=len(ids) - len(set(ids)),
         )
-        if atype not in ("paired_t", "descriptive") and len(set(ids)) < len(ids):
+        if atype not in ("paired_t", "paired_sign", "descriptive") and len(set(ids)) < len(ids):
             return (
                 {**res, "status": "failed"},
                 [aid + ": repeated unit_id. Summarize technical replicates or specify a paired design."],
                 warnings,
             )
         if len(ids) < len(rows):
-            if atype not in {"paired_t", "descriptive"}:
+            if atype not in {"paired_t", "paired_sign", "descriptive"}:
                 return (
                     {**res, "status": "failed"},
                     [aid + ": independent units cannot be confirmed with missing unit_id"],
@@ -1175,12 +1433,15 @@ def _calculate(
             warnings.append(aid + ": missing unit identifiers")
     method = spec_item.get("primary_test", "auto")
     allowed = {
-        "paired_t": ["paired_t"],
+        "paired_t": ["paired_t", "sign_test"],
+        "paired_sign": ["sign_test", "paired_t"],
         "ols_regression": ["ols_regression"],
         "multi_group_comparison": ["one_way_anova", "welch_anova", "kruskal_wallis"],
         "two_group_comparison": ["mann_whitney_u", "welch_t"],
         "correlation": ["pearson", "spearman"],
         "categorical_chi2": ["fisher_exact", "pearson_chi2"],
+        "binary_comparison": ["fisher_exact", "pearson_chi2"],
+        "proportion_test": ["fisher_exact", "pearson_chi2"],
     }
     if method != "auto" and method not in allowed.get(atype, []):
         return (
@@ -1188,7 +1449,11 @@ def _calculate(
             [aid + ": primary_test incompatible with analysis_type"],
             warnings,
         )
-    if atype == "paired_t":
+    pt_raw = spec_item.get("practical_threshold", spec_item.get("meaningful_difference"))
+    practical_threshold = _to_float(pt_raw) if pt_raw is not None else None
+    if practical_threshold is not None and practical_threshold <= 0:
+        practical_threshold = None
+    if atype in {"paired_t", "paired_sign"}:
         x, y = spec_item.get("x_col"), spec_item.get("y_col")
         subject = spec_item.get("pair_id") or spec_item.get("unit_id")
         if subject == y or (subject and subject == x):
@@ -1224,7 +1489,7 @@ def _calculate(
                     ],
                     warnings,
                 )
-            paired = {}
+            paired: dict[str, dict[str, tuple[int, float | None, Decimal | None]]] = {}
             n_other = n_no_id = 0
             for i, r in enumerate(rows, 1):
                 sid = level(r[subject])
@@ -1244,16 +1509,27 @@ def _calculate(
                         ],
                         warnings,
                     )
-                slot[when] = (i, _to_float(r[y]))
-            pairs = [
-                (v.get(before, (None, None))[1], v.get(after, (None, None))[1]) for v in paired.values()
-            ]
+                slot[when] = (i, _to_float(r[y]), _to_decimal(r[y]))
+            valid_long = []
+            for sid, v in paired.items():
+                _, a_f, a_d = v.get(before, (0, None, None))
+                _, b_f, b_d = v.get(after, (0, None, None))
+                if a_f is not None and b_f is not None and a_d is not None and b_d is not None:
+                    valid_long.append((f"pair_{sid}", a_f, b_f, a_d, b_d))
+            valid_pairs = valid_long
+            n = len(valid_pairs)
             res.update(
+                y_col=y,
                 pair_id=subject,
                 condition_col=condition,
                 contrast=f"{after} - {before}",
+                n_subjects=len(paired),
+                excluded_pairs=len(paired) - n,
                 unidentified_rows=n_no_id,
                 other_level_rows=n_other,
+                included_source_rows=n * 2,
+                excluded_rows=len(rows) - 2 * n,
+                analysis_unit="matched pair",
             )
         else:
             if x not in cols or x == y:
@@ -1276,38 +1552,117 @@ def _calculate(
                     [aid + ": convert paired outcomes to the same units before subtraction"],
                     warnings,
                 )
-            pairs = [(_to_float(r.get(x)), _to_float(r.get(y))) for r in rows]
-            res.update(x_col=x, contrast=f"{y} - {x}")
-        valid = [(a, b) for a, b in pairs if a is not None and b is not None]
-        n = len(valid)
-        included = 2 * n if condition else n
-        diff = [b - a for a, b in valid]
+            valid_pairs = []
+            for idx_r, r in enumerate(rows, 1):
+                a_f, b_f = _to_float(r.get(x)), _to_float(r.get(y))
+                a_d, b_d = _to_decimal(r.get(x)), _to_decimal(r.get(y))
+                if a_f is not None and b_f is not None and a_d is not None and b_d is not None:
+                    valid_pairs.append((f"pair_{idx_r}", a_f, b_f, a_d, b_d))
+            n = len(valid_pairs)
+            res.update(
+                x_col=x,
+                y_col=y,
+                contrast=f"{y} - {x}",
+                n_subjects=len(rows),
+                excluded_pairs=len(rows) - n,
+                included_source_rows=n,
+                excluded_rows=len(rows) - n,
+                analysis_unit="matched pair",
+            )
+        pair_diffs_dec = [(lbl, b_d - a_d) for lbl, _, _, a_d, b_d in valid_pairs]
+        diff_dec = [d for _, d in pair_diffs_dec]
+        diff = [float(d) for d in diff_dec]
+        sign_res = _paired_sign_exact_ci(diff_dec)
         res.update(
-            y_col=y, analysis_unit="matched pair", n_subjects=len(pairs),
-            excluded_pairs=len(pairs) - n, included_source_rows=included,
-            excluded_rows=len(rows) - included,
-            differences=_moments(diff),
-            wilcoxon=_signed_rank(diff),
+            differences=_moments(diff, dec_vals=diff_dec),
             n_included=n,
             n_pairs=n,
-            assumption="Independent subjects, approximately normal within-pair differences",
+            n_nonzero=sign_res["n_nonzero"],
+            n_ties=sign_res["n_ties"],
+            sign_test=sign_res,
+            assumption="Independent subjects; paired_t assumes approximately normal within-pair differences while paired_sign is distribution-free on non-tie pairs.",
         )
         if n:
+            piv_d = min(diff_dec)
+            centered_d = [float(d - piv_d) for d in diff_dec]
+            if all(math.isfinite(v) for v in centered_d):
+                delta_est = float(piv_d) + statistics.fmean(centered_d)
+            else:
+                delta_est = statistics.fmean(diff)
             res.update(
-                mean_diff=statistics.fmean(diff),
-                before_mean=statistics.fmean(a for a, b in valid),
-                after_mean=statistics.fmean(b for a, b in valid),
+                mean_diff=delta_est,
+                before_mean=statistics.fmean(a_f for _, a_f, _, _, _ in valid_pairs),
+                after_mean=statistics.fmean(b_f for _, _, b_f, _, _ in valid_pairs),
             )
-        sd = statistics.stdev(diff) if n >= 2 else None
+        use_sign = (atype == "paired_sign") or (method == "sign_test")
+        if use_sign:
+            if sign_res["n_nonzero"] == 0:
+                return (
+                    {**res, "status": "zero_variance"},
+                    errors,
+                    warnings + [f"{aid}: all {n} pairs are tied (n_nonzero=0); sign test has no non-tie denominator"],
+                )
+            loo_sign = None
+            if n <= 200:
+                n_pos = sign_res["n_positive"]
+                n_neg = sign_res["n_negative"]
+                nz = sign_res["n_nonzero"]
+                base_bal = sign_res["direction_balance"]
+                trials_s: list[tuple[str, float | None]] = []
+                for lbl, d_dec in pair_diffs_dec:
+                    if d_dec > 0:
+                        rem = ((n_pos - 1) - n_neg) / (nz - 1) if nz > 1 else None
+                    elif d_dec < 0:
+                        rem = (n_pos - (n_neg - 1)) / (nz - 1) if nz > 1 else None
+                    else:
+                        rem = base_bal
+                    trials_s.append((lbl, rem))
+                loo_sign = _leave_one_unit_out_summary(
+                    "pair", base_bal, trials_s, practical_threshold=practical_threshold
+                )
+            res.update(
+                inferential=True,
+                recommended_test="paired_sign",
+                primary_p_value=sign_res["p_value"],
+                primary_effect_size=(
+                    f"positive_prop={sign_res['positive_proportion']:.4f} "
+                    f"(n_nonzero={sign_res['n_nonzero']}/{n}, CI95={sign_res['clopper_pearson_ci95_proportion']})"
+                ),
+                leave_one_out_sensitivity=loo_sign,
+            )
+            return res, errors, warnings
+        if n < 2:
+            return (
+                {**res, "status": "insufficient_sample"},
+                errors,
+                warnings + [aid + ": no estimable paired standard error"],
+            )
+        piv_d = min(diff_dec)
+        centered_d = [float(d - piv_d) for d in diff_dec]
+        if all(math.isfinite(v) for v in centered_d):
+            c_mean = statistics.fmean(centered_d)
+            delta = float(piv_d) + c_mean
+            sd = statistics.stdev(centered_d)
+        else:
+            delta = statistics.fmean(diff)
+            sd = statistics.stdev(diff)
         if not sd:
             return (
-                {**res, "status": "insufficient_sample" if n < 2 else "zero_variance"},
+                {**res, "status": "zero_variance"},
                 errors,
-                [aid + ": no estimable paired standard error"],
+                warnings + [aid + ": no estimable paired standard error"],
             )
         se = sd / math.sqrt(n)
-        delta = res["mean_diff"]
         crit = _t_crit_95(n - 1)
+        loo_pt = None
+        if n <= 200:
+            sum_dec = sum(diff_dec, Decimal(0))
+            trials_pt = [
+                (lbl, float((sum_dec - d_dec) / Decimal(n - 1))) for lbl, d_dec in pair_diffs_dec
+            ]
+            loo_pt = _leave_one_unit_out_summary(
+                "pair", delta, trials_pt, practical_threshold=practical_threshold
+            )
         res.update(
             inferential=True,
             recommended_test="paired_t",
@@ -1319,6 +1674,7 @@ def _calculate(
             t_stat=delta / se,
             ci95_diff=[delta - crit * se, delta + crit * se],
             primary_p_value=_t_sf_two_sided(delta / se, n - 1),
+            leave_one_out_sensitivity=loo_pt,
         )
         return res, errors, warnings
 
@@ -1366,11 +1722,14 @@ def _calculate(
                 warnings,
             )
         groups: dict[str, list[float]] = {}
-        for r in rows:
+        groups_dec: dict[str, list[tuple[int, Decimal]]] = {}
+        for idx_r, r in enumerate(rows, start=1):
             v = _to_float(r.get(y_col))
+            vd = _to_decimal(r.get(y_col))
             gv = level(r.get(g_col))
-            if v is not None and gv:
+            if v is not None and vd is not None and gv:
                 groups.setdefault(gv, []).append(v)
+                groups_dec.setdefault(gv, []).append((idx_r, vd))
         ga = str(spec_item.get("group_a", "")).strip()
         gb = str(spec_item.get("group_b", "")).strip()
         keys = sorted(groups.keys())
@@ -1389,6 +1748,10 @@ def _calculate(
                 )
             ga, gb = keys[0], keys[1]
         xa, xb = groups.get(ga, []), groups.get(gb, [])
+        xa_dec_pairs = groups_dec.get(ga, [])
+        xb_dec_pairs = groups_dec.get(gb, [])
+        xa_dec = [d for _, d in xa_dec_pairs]
+        xb_dec = [d for _, d in xb_dec_pairs]
         res.update(
             group_a=ga,
             group_b=gb,
@@ -1402,35 +1765,37 @@ def _calculate(
             )
             res["status"] = "insufficient_sample"
             return res, errors, warnings
-        res["levene_median"] = _spread_diagnostics([xa, xb])
-        ma, mb = _moments(xa), _moments(xb)
-        va = statistics.variance(xa)
-        vb = statistics.variance(xb)
-        if va == 0.0 and vb == 0.0 and (xa[0] == xb[0] or method == "welch_t"):
+        # Shift-invariant shared-pivot centering using exact Decimals (immune to 1e11..4e15 constant shifts)
+        _, sa, sb = _pivot_center_pair(xa_dec, xb_dec)
+        res["levene_median"] = _spread_diagnostics([sa, sb])
+        ma, mb = _moments(xa, dec_vals=xa_dec), _moments(xb, dec_vals=xb_dec)
+        va = statistics.variance(sa)
+        vb = statistics.variance(sb)
+        if va == 0.0 and vb == 0.0 and (xa_dec[0] == xb_dec[0] or method == "welch_t"):
             warnings.append(f"{aid}: zero within-group variance in both groups `{ga}` and `{gb}`")
             res.update(
                 {"group_a": ga, "group_b": gb, "stats_a": ma, "stats_b": mb, "status": "zero_variance"}
             )
             return res, errors, warnings
-        mean_diff = statistics.fmean(xa) - statistics.fmean(xb)
-        se_diff = math.sqrt(va / len(xa) + vb / len(xb))
+        mean_diff = statistics.fmean(sa) - statistics.fmean(sb)
+        se_diff = math.sqrt(va / len(sa) + vb / len(sb))
         t_stat = mean_diff / se_diff if se_diff > 0 else 0.0
-        num = (va / len(xa) + vb / len(xb)) ** 2
-        den = ((va / len(xa)) ** 2) / (len(xa) - 1) + ((vb / len(xb)) ** 2) / (len(xb) - 1)
-        df_welch = num / den if den > 0 else float(len(xa) + len(xb) - 2)
+        num = (va / len(sa) + vb / len(sb)) ** 2
+        den = ((va / len(sa)) ** 2) / (len(sa) - 1) + ((vb / len(sb)) ** 2) / (len(sb) - 1)
+        df_welch = num / den if den > 0 else float(len(sa) + len(sb) - 2)
         p_welch = _t_sf_two_sided(t_stat, df_welch)
         t_c = _t_crit_95(df_welch)
         diff_ci = [mean_diff - t_c * se_diff, mean_diff + t_c * se_diff]
-        s_pooled = math.sqrt(((len(xa) - 1) * va + (len(xb) - 1) * vb) / max(1, len(xa) + len(xb) - 2))
+        s_pooled = math.sqrt(((len(sa) - 1) * va + (len(sb) - 1) * vb) / max(1, len(sa) + len(sb) - 2))
         cohen_d = mean_diff / s_pooled if s_pooled > 0 else 0.0
-        j_corr = 1.0 - 3.0 / max(1.0, 4.0 * (len(xa) + len(xb) - 2) - 1.0)
+        j_corr = 1.0 - 3.0 / max(1.0, 4.0 * (len(sa) + len(sb) - 2) - 1.0)
         hedges_g = cohen_d * j_corr
         if s_pooled > 0 and spec_item.get("effect_ci", True):
-            res["hedges_g_uncertainty"] = _bootstrap_g(xa, xb, ga, gb, j_corr)
-        # Mann-Whitney U
-        combined = xa + xb
+            res["hedges_g_uncertainty"] = _bootstrap_g(sa, sb, ga, gb, j_corr)
+        # Mann-Whitney U (exact shifted values so huge shifts never collapse ranks into float ties)
+        combined = sa + sb
         ranks, tie_sum = _average_ranks(combined)
-        n1, n2 = len(xa), len(xb)
+        n1, n2 = len(sa), len(sb)
         r1 = sum(ranks[:n1])
         u1 = r1 - n1 * (n1 + 1) / 2.0
         u2 = n1 * n2 - u1
@@ -1457,10 +1822,25 @@ def _calculate(
         if method != "auto":
             recommended = method
         primary_p = p_welch if recommended == "welch_t" else p_mwu
-        median_diff = statistics.median(xa) - statistics.median(xb)
-        boot_med_ci = _bootstrap_median_diff_ci(xa, xb)
+        median_diff = statistics.median(sa) - statistics.median(sb)
+        boot_med_ci = _bootstrap_median_diff_ci(sa, sb)
+        perm_res = _permutation_two_sample_shifted(xa_dec, xb_dec) if N <= 200 else None
+        loo_2g = None
+        if N <= 200:
+            sum_a = sum(xa_dec, Decimal(0))
+            sum_b = sum(xb_dec, Decimal(0))
+            trials_2g: list[tuple[str, float | None]] = []
+            for r_id, vd in xa_dec_pairs:
+                rem = float((sum_a - vd) / Decimal(n1 - 1) - sum_b / Decimal(n2)) if n1 > 1 else None
+                trials_2g.append((f"{ga}:row_{r_id}", rem))
+            for r_id, vd in xb_dec_pairs:
+                rem = float(sum_a / Decimal(n1) - (sum_b - vd) / Decimal(n2 - 1)) if n2 > 1 else None
+                trials_2g.append((f"{gb}:row_{r_id}", rem))
+            loo_2g = _leave_one_unit_out_summary(
+                "individual", mean_diff, trials_2g, practical_threshold=practical_threshold
+            )
         sens_2g: dict[str, Any] | None = None
-        xa_in, xb_in = _iqr_inliers(xa), _iqr_inliers(xb)
+        xa_in, xb_in = _iqr_inliers(sa), _iqr_inliers(sb)
         res["iqr_retained_by_group"] = {ga: len(xa_in), gb: len(xb_in)}
         n_out_removed = (len(xa) - len(xa_in)) + (len(xb) - len(xb_in))
         if n_out_removed > 0 and len(xa_in) >= 2 and len(xb_in) >= 2:
@@ -1546,6 +1926,8 @@ def _calculate(
                     "median_diff": round(median_diff, 6),
                     "bootstrap_ci95_median_diff": boot_med_ci,
                 },
+                "permutation_test": perm_res,
+                "leave_one_out_sensitivity": loo_2g,
                 "sensitivity_without_iqr_outliers": sens_2g,
                 "primary_p_value": primary_p,
                 "primary_effect_size": (
@@ -2224,9 +2606,13 @@ def _calculate(
         )
         return res, errors, warnings
 
-    if atype == "categorical_chi2":
-        x_col = str(spec_item.get("x_col") or spec_item.get("row_col") or "").strip()
-        y_col = str(spec_item.get("y_col") or spec_item.get("col_col") or "").strip()
+    if atype in {"categorical_chi2", "binary_comparison", "proportion_test"}:
+        x_col = str(
+            spec_item.get("x_col") or spec_item.get("row_col") or spec_item.get("group_col") or ""
+        ).strip()
+        y_col = str(
+            spec_item.get("y_col") or spec_item.get("col_col") or spec_item.get("outcome_col") or ""
+        ).strip()
         if x_col not in cols or y_col not in cols:
             return (
                 {**res, "status": "failed"},
@@ -2242,13 +2628,21 @@ def _calculate(
         counts: dict[tuple[str, str], int] = {}
         r_levels: set[str] = set()
         c_levels: set[str] = set()
-        for r in rows:
+        obs_pairs: list[tuple[int, str, str]] = []
+        for idx_r, r in enumerate(rows, start=1):
             xv, yv = level(r.get(x_col)), level(r.get(y_col))
             if xv and yv:
                 r_levels.add(xv)
                 c_levels.add(yv)
                 counts[(xv, yv)] = counts.get((xv, yv), 0) + 1
+                obs_pairs.append((idx_r, xv, yv))
         rl, cl = sorted(r_levels), sorted(c_levels)
+        ga_bin = str(spec_item.get("group_a") or "").strip()
+        gb_bin = str(spec_item.get("group_b") or "").strip()
+        if ga_bin and gb_bin and ga_bin in r_levels and gb_bin in r_levels and ga_bin != gb_bin:
+            rl = [ga_bin, gb_bin]
+            obs_pairs = [(i, xv, yv) for i, xv, yv in obs_pairs if xv in {ga_bin, gb_bin}]
+            counts = {(xv, yv): counts.get((xv, yv), 0) for xv in rl for yv in cl}
         res.update(n_included=sum(counts.values()), excluded_rows=len(rows) - sum(counts.values()))
         if len(rl) < 2 or len(cl) < 2:
             return (
@@ -2273,13 +2667,16 @@ def _calculate(
         p_val = _chi2_sf(chi2, df)
         cramers_v = math.sqrt(chi2 / (N * max(1, min(len(rl) - 1, len(cl) - 1)))) if N > 0 else 0.0
         table = [[counts.get((rr, cc), 0) for cc in cl] for rr in rl]
-        use_exact = method == "fisher_exact" or (
-            method == "auto" and len(rl) == len(cl) == 2 and (low_exp or N < 40)
+        is_2x2 = len(rl) == 2 and len(cl) == 2
+        use_exact = (
+            method == "fisher_exact"
+            or atype in {"binary_comparison", "proportion_test"}
+            or (method == "auto" and is_2x2 and (low_exp or N < 40))
         )
-        if use_exact and len(rl) + len(cl) != 4:
+        if use_exact and not is_2x2:
             return (
                 {**res, "status": "failed"},
-                [aid + ": Fisher option requires a 2 by 2 table"],
+                [aid + ": Fisher / binary proportion option requires a 2 by 2 table"],
                 warnings,
             )
         res.update(
@@ -2293,11 +2690,61 @@ def _calculate(
         )
         if use_exact:
             p_val = _fisher_tail(table)
-        if low_exp > 0:
-            if not use_exact:
-                warnings.append(
-                    f"{aid}: {low_exp} contingency cell(s) have expected count < 5; consider Fisher exact test"
+        if low_exp > 0 and not use_exact:
+            warnings.append(
+                f"{aid}: {low_exp} contingency cell(s) have expected count < 5; consider Fisher exact test"
+            )
+        rd_block: dict[str, Any] | None = None
+        loo_bin: dict[str, Any] | None = None
+        if is_2x2:
+            ev_spec = str(spec_item.get("event_level") or spec_item.get("success_level") or "").strip()
+            if ev_spec in cl:
+                ev_lvl = ev_spec
+            else:
+                pos_pref = next(
+                    (
+                        c
+                        for c in cl
+                        if c.lower() in {"1", "yes", "true", "positive", "event", "success", "responder"}
+                    ),
+                    None,
                 )
+                ev_lvl = pos_pref if pos_pref is not None else cl[0]
+            k1 = counts.get((rl[0], ev_lvl), 0)
+            n1 = row_tot[rl[0]]
+            k2 = counts.get((rl[1], ev_lvl), 0)
+            n2 = row_tot[rl[1]]
+            if n1 > 0 and n2 > 0:
+                rd_block = _newcombe_risk_diff_ci(k1, n1, k2, n2)
+                rd_block.update(
+                    {
+                        "group_a": rl[0],
+                        "group_b": rl[1],
+                        "event_level": ev_lvl,
+                        "contrast": f"{rl[0]} - {rl[1]}",
+                    }
+                )
+                if N <= 200:
+                    trials_b: list[tuple[str, float | None]] = []
+                    for r_id, xv, yv in obs_pairs:
+                        is_ev = int(yv == ev_lvl)
+                        if xv == rl[0]:
+                            rem = ((k1 - is_ev) / (n1 - 1) - k2 / n2) if n1 > 1 else None
+                        else:
+                            rem = (k1 / n1 - (k2 - is_ev) / (n2 - 1)) if n2 > 1 else None
+                        trials_b.append((f"{xv}:row_{r_id}", rem))
+                    loo_bin = _leave_one_unit_out_summary(
+                        "individual",
+                        rd_block["risk_diff"],
+                        trials_b,
+                        practical_threshold=practical_threshold,
+                    )
+        eff_str = f"Cramers_V={cramers_v:.4f}"
+        if rd_block is not None:
+            eff_str += (
+                f"; RD={rd_block['risk_diff']:.4f} "
+                f"(Newcombe 95pct CI [{rd_block['ci95'][0]:.4f}, {rd_block['ci95'][1]:.4f}])"
+            )
         res.update(
             {
                 "x_col": x_col,
@@ -2307,7 +2754,9 @@ def _calculate(
                 "df": df,
                 "primary_p_value": p_val,
                 "cramers_v": round(cramers_v, 6),
-                "primary_effect_size": f"Cramers_V={cramers_v:.4f}",
+                "risk_difference": rd_block,
+                "leave_one_out_sensitivity": loo_bin,
+                "primary_effect_size": eff_str,
                 "cells_expected_lt_5": low_exp,
                 "inferential": True,
             }
@@ -2364,6 +2813,13 @@ def _classify_practical_significance(r: dict[str, Any]) -> dict[str, Any] | None
             if val < 0.2
             else ("small" if val < 0.5 else ("medium" if val < 0.8 else "large"))
         )
+    elif atype == "paired_sign" and (r.get("sign_test") or {}).get("direction_balance") is not None:
+        metric, val = "|direction_balance|", abs(float(r["sign_test"]["direction_balance"]))
+        mag = (
+            "negligible"
+            if val < 0.1
+            else ("small" if val < 0.3 else ("medium" if val < 0.5 else "large"))
+        )
     elif atype == "multi_group_comparison":
         ova = r.get("one_way_anova") or {}
         kw = r.get("kruskal_wallis") or {}
@@ -2407,7 +2863,7 @@ def _classify_practical_significance(r: dict[str, Any]) -> dict[str, Any] | None
             if val < 0.02
             else ("small" if val < 0.13 else ("medium" if val < 0.26 else "large"))
         )
-    elif atype == "categorical_chi2" and r.get("cramers_v") is not None:
+    elif atype in {"categorical_chi2", "binary_comparison", "proportion_test"} and r.get("cramers_v") is not None:
         metric, val = "Cramers_V", float(r["cramers_v"])
         mag = (
             "negligible"
@@ -2446,6 +2902,14 @@ def _estimate(r):
         return None
     if test == "paired_t":
         name, v, ci = r["contrast"], r["mean_diff"], r["ci95_diff"]
+    elif test == "paired_sign" and r.get("sign_test"):
+        st = r["sign_test"]
+        name, v, ci, unit = (
+            "direction balance (pos - neg)/n_nonzero",
+            st["direction_balance"],
+            st["clopper_pearson_ci95_balance"],
+            "",
+        )
     elif test == "welch_t":
         w = r["welch_t"]
         name, v, ci = f"{r['group_a']} − {r['group_b']} (mean)", w["mean_diff"], w["ci95_diff"]
@@ -2466,7 +2930,11 @@ def _estimate(r):
     elif test == "ols_regression":
         name, v, ci, unit = "R²", r["r_squared"], None, ""
     elif test in ("fisher_exact", "pearson_chi2"):
-        name, v, ci, unit = "Cramér V", r["cramers_v"], None, ""
+        if r.get("analysis_type") in {"binary_comparison", "proportion_test"} and r.get("risk_difference"):
+            rd = r["risk_difference"]
+            name, v, ci, unit = f"risk difference ({rd['contrast']})", rd["risk_diff"], rd["ci95"], ""
+        else:
+            name, v, ci, unit = "Cramér V", r["cramers_v"], None, ""
     elif r.get("overall"):
         o = r["overall"]
         name, v, ci = (
@@ -2529,11 +2997,21 @@ def _run_analysis(spec_item, input_dir, plot_out=None):
         if (
             not limit
             or limit < 0
-            or r.get("recommended_test") not in ("paired_t", "welch_t", "pearson", "spearman")
+            or r.get("recommended_test")
+            not in (
+                "paired_t",
+                "paired_sign",
+                "welch_t",
+                "mann_whitney_u",
+                "pearson",
+                "spearman",
+                "fisher_exact",
+                "pearson_chi2",
+            )
         ):
             err.append(
                 aid
-                + ": positive practical_threshold requires a paired/Welch mean difference or correlation"
+                + ": positive practical_threshold requires a paired, two-group, binary, or correlation analysis"
             )
             r["status"] = "failed"
         elif estimate:
@@ -2794,7 +3272,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "files_count": len(inventory),
         "tables_profiled": len(profiles),
-        "scipy_available": find_spec("scipy") is not None,
+        "scipy_available": try_import_optional("scipy.stats") is not None,
         "source_parity": source_parity,
         "inventory": inventory,
         "unreadable_files": unreadable,
@@ -3535,11 +4013,17 @@ def cmd_build(args: argparse.Namespace) -> int:
             "n_trimmed",
             "direction_consistent",
             "reason",
+            "loo_n_units",
+            "loo_direction_flips",
+            "loo_zero_crossings",
+            "loo_threshold_crossings",
+            "loo_robust_direction",
         ],
     )
     sw.writeheader()
     for r in computed_results:
         sn = r.get("sensitivity_without_iqr_outliers") or {}
+        loo = r.get("leave_one_out_sensitivity") or {}
         lv = r.get("levene_median") or {}
         bp = r.get("breusch_pagan") or {}
         rsh = r.get("residual_shapiro") or {}
@@ -3552,6 +4036,15 @@ def cmd_build(args: argparse.Namespace) -> int:
                 "n_trimmed": sn.get("n_trimmed"),
                 "direction_consistent": sn.get("direction_consistent"),
                 "reason": sn.get("reason"),
+                "loo_n_units": loo.get("n_units_tested", "") if loo else "",
+                "loo_direction_flips": loo.get("direction_flips_count", "") if loo else "",
+                "loo_zero_crossings": loo.get("zero_crossings_count", "") if loo else "",
+                "loo_threshold_crossings": (
+                    loo.get("threshold_crossings_count", "")
+                    if (loo and loo.get("threshold_crossings_count") is not None)
+                    else ""
+                ),
+                "loo_robust_direction": loo.get("robust_direction", "") if loo else "",
                 "analysis_id": r.get("analysis_id", ""),
                 "analysis_type": r.get("analysis_type", ""),
                 "recommended_test": r.get("recommended_test", r.get("analysis_type", "")),
@@ -3628,13 +4121,6 @@ def cmd_build(args: argparse.Namespace) -> int:
             md_lines.append(
                 f"- Field {col} — {info['missing']} missing, {info['invalid_numeric']} invalid numeric values"
             )
-        if "wilcoxon" in r:
-            w = r["wilcoxon"]
-            md_lines.append(
-                f"- Wilcoxon signed-rank sensitivity ({w['method']}, symmetric differences assumed), "
-                f"nonzero pairs={w['n_nonzero']}, omitted zeros={w['zero_count']}, "
-                f"W={w['statistic'] if w['statistic'] is not None else 'NA'}, two-sided unadjusted p={_fmt_p(w['p_value'])}."
-            )
         if "group_counts" in r:
             md_lines.append("- Valid outcomes by group — " + str(r["group_counts"]))
         if "levene_median" in r:
@@ -3680,6 +4166,31 @@ def cmd_build(args: argparse.Namespace) -> int:
                 md_lines.append("- Sensitivity review — " + sn["reason"])
             md_lines.append(
                 f"- {sn.get('primary_test')} IQR outlier sensitivity (`outliers_excluded={sn['outliers_excluded']}`, `n_trimmed={sn['n_trimmed']}`): trimmed p=`{_fmt_p(sn['primary_p_trimmed'])}`, robust_at_0.05=`{sn['significance_robust_alpha05']}`."
+            )
+        if r.get("risk_difference"):
+            rd = r["risk_difference"]
+            md_lines.append(
+                f"- Binary risk difference ({rd['contrast']}, event=`{rd['event_level']}`): "
+                f"RD={rd['risk_diff']:.6g}, Newcombe-Wilson 95% CI {rd['ci95']}, OR={rd['odds_ratio']}, Fisher p=`{_fmt_p(rd['fisher_p_value'])}`."
+            )
+        if r.get("sign_test"):
+            st = r["sign_test"]
+            md_lines.append(
+                f"- Paired sign test (raw N={st['n_pairs']}, non-tie n_nonzero={st['n_nonzero']}, ties={st['n_ties']}): "
+                f"pos={st['n_positive']}, neg={st['n_negative']}, p_pos={st['positive_proportion']}, "
+                f"Clopper-Pearson 95% CI {st['clopper_pearson_ci95_proportion']}, exact p=`{_fmt_p(st['p_value'])}`."
+            )
+        if r.get("leave_one_out_sensitivity"):
+            loo = r["leave_one_out_sensitivity"]
+            th_txt = (
+                f", threshold_crossings={loo['threshold_crossings_count']} (threshold={loo['practical_threshold']})"
+                if loo.get("practical_threshold") is not None
+                else ""
+            )
+            md_lines.append(
+                f"- Leave-one-{loo['unit_kind']}-out sensitivity (n={loo['n_units_tested']}): "
+                f"range=[{loo['min_effect_without']}, {loo['max_effect_without']}], max_abs_change={loo['max_abs_change']}, "
+                f"direction_flips={loo['direction_flips_count']}, zero_crossings={loo['zero_crossings_count']}{th_txt}."
             )
         if r.get("recommended_test") == "welch_anova" and r.get("welch_anova"):
             wa = r["welch_anova"]
@@ -3951,6 +4462,8 @@ def cmd_build(args: argparse.Namespace) -> int:
                 ),
                 "pearson_ci95": (r.get("pearson") or {}).get("ci95"),
                 "spearman_bootstrap_ci95": (r.get("spearman") or {}).get("bootstrap_ci95"),
+                "risk_difference": r.get("risk_difference"),
+                "sign_test": r.get("sign_test"),
                 "breusch_pagan": r.get("breusch_pagan"),
             }
             for r in computed_results
@@ -3959,10 +4472,11 @@ def cmd_build(args: argparse.Namespace) -> int:
         "sensitivity_analysis": [
             {
                 "analysis_id": r["analysis_id"],
-                "sensitivity_without_iqr_outliers": r["sensitivity_without_iqr_outliers"],
+                "sensitivity_without_iqr_outliers": r.get("sensitivity_without_iqr_outliers"),
+                "leave_one_out_sensitivity": r.get("leave_one_out_sensitivity"),
             }
             for r in computed_results
-            if r.get("sensitivity_without_iqr_outliers")
+            if r.get("sensitivity_without_iqr_outliers") or r.get("leave_one_out_sensitivity")
         ],
         "interpretations": interpretations,
         "exceptions": spec.get("exceptions", []),
@@ -4041,7 +4555,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Analyze tabular data and verify estimates and interpretations (v4.1.1)."
+        description="Analyze tabular data and verify estimates and interpretations (v5.0.0)."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

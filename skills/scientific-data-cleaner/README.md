@@ -1,4 +1,4 @@
-# Scientific Data Cleaner (`scientific-data-cleaner` v4.1.1)
+# Scientific Data Cleaner (`scientific-data-cleaner` v5.0.0)
 
 Lightweight zero-dependency Python 3.9+ declarative scientific data cleaning, separate `unit_column` exact-Decimal SI conversion, superscript scientific notation parsing, 5-state missing/zero separation, cell-level audit logging, and zero-drift quality report reconciliation engine.
 
@@ -34,8 +34,4 @@ python3 -B benchmarks/run_ablation.py
 
 - Built for published aggregate table transcriptions with storage/encoding faults, data dictionaries, per-metric SI unit/QC rules, and explicit cleaning workorders.
 - Never modifies `/input/`, never silently imputes missing/invalid values with mean/median/0, and never infers raw population statistics.
-- Preserves leading-zero identifiers, case-sensitive SI units (`mW` != `MW`, `m` != `M`), unit exponents (`m²`/`cm⁻²`), and ambiguous slash dates for downstream audit.
-
-## 4.1.1
-
-预解析各列哨兵码，保留含区间或 ± 的数值和原单位。缺失或含哨兵码的主键不参与合并。
+- Preserves leading-zero and long >=16-digit identifiers, trailing zeros, order-independent duplicate resolution with conflict ledgers, unit-bearing zero sentinel protection, exact reversible scientific notation/bound conversions, case-sensitive SI units (`mW` != `MW`, `m` != `M`), unit exponents (`m²`/`cm⁻²`), and ambiguous slash dates for downstream audit.

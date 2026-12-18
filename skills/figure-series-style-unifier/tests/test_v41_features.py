@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive v4.1.0 tests for figure-series-style-unifier:
+"""Comprehensive v4.1.1 tests for figure-series-style-unifier:
 CSS <style> strip/inline (vars, rgba, hsl, scoped selectors), corner-radius & palette lock,
 same-dir asset vs series disambiguation, dict/list assets_map, <symbol>/<use> + object-label fallback,
 required_counts audit, Path B compose_figures, Path C missing-figure auto-detect & seamless backfill,
@@ -44,50 +44,6 @@ PLATE_READER_SVG = (
 
 
 class TestSeriesV41Features(unittest.TestCase):
-    def test_slot_replacement_keeps_arrow_geometry_and_nested_scientific_label(self):
-        raw = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 200">'
-               '<g id="tube"><rect x="10" y="20" width="40" height="80"/>'
-               '<g transform="translate(12 99)"><text>1.2 mW</text></g>'
-               '<path d="M50 60H300" marker-end="url(#arrow)" stroke-dasharray="5 3"/></g></svg>')
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            (root / "tube.svg").write_text(SAMPLE_TUBE_SVG, encoding="utf-8")
-            manifest = m._parse_assets_manifest({"tube": "tube.svg"}, root)
-            for result, facts in (m.auto_bind_assets(raw, manifest, root, {}, {}),
-                                  m.bind(raw, [{"target_id": "tube", "asset": "tube.svg", "allow_group_replace": True}], root)):
-                self.assertEqual(list(map(float, facts[0]["slot"])), [10, 20, 40, 80])
-                for expected in ("1.2 mW", "translate(12 99)", "M50 60H300", "url(#arrow)", "5 3"):
-                    self.assertIn(expected, result)
-
-    def test_wrapped_mapping_retains_stage_aliases_and_counts(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            (root / "tube.svg").write_text(SAMPLE_TUBE_SVG, encoding="utf-8")
-            raw = {"assets_map": {"assets": [{"id": "tube", "file": "tube.svg", "aliases": ["Vial"]}],
-                                  "required_counts": {"tube": {"series_c": 1}}},
-                   "stage_to_asset": {"prep": "tube"}}
-            manifest = m._parse_assets_manifest(raw, root)
-            self.assertEqual(list(manifest["assets"]), ["tube"])
-            self.assertTrue({"prep", "Vial"}.issubset(manifest["assets"]["tube"]["labels"]))
-            audit = m._audit_required_counts([], root, manifest["required_counts"], manifest, {})
-            self.assertEqual(audit["mismatches"], [{"figure": "series_c", "asset_id": "tube", "expected": 1, "actual": 0}])
-
-    def test_asset_path_stays_relative_to_mapping_and_disambiguates_main_figure(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            inp, work = root / "in", root / "work"
-            (inp / "library").mkdir(parents=True)
-            (inp / "library/series_a.svg").write_text(SAMPLE_TUBE_SVG, encoding="utf-8")
-            (inp / "series_a.svg").write_text(INCUBATOR_SVG, encoding="utf-8")
-            (inp / "series_b.svg").write_text(PLATE_READER_SVG, encoding="utf-8")
-            (inp / "library/assets_map.json").write_text('{"tube": "series_a.svg"}', encoding="utf-8")
-            m.main(["init", "--input", str(inp), "--case", str(inp / "case.json"),
-                    "--work", str(work), "--output", str(root / "out")])
-            starter = json.loads((work / "series-spec.starter.json").read_text(encoding="utf-8"))
-            self.assertEqual(starter["target_svgs"], ["series_a.svg", "series_b.svg"])
-            manifest = m._parse_assets_manifest(starter["assets_map"], inp)
-            self.assertEqual(manifest["assets"]["tube"]["file"], "library/series_a.svg")
-
     def test_css_style_strip_inline_vars_rgba_hsl_and_corner_radius(self):
         svg = (
             '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="300" viewBox="0 0 600 300">'

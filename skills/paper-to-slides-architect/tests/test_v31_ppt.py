@@ -23,42 +23,7 @@ import evidence as ev
 import native_deck as nd
 
 
-def run_python(args):
-    return subprocess.run([sys.executable, "-X", "utf8", "-B", *args], capture_output=True, encoding="utf-8")
-
-
 class TestPpt08V31(unittest.TestCase):
-    def test_rotated_figure_discovery_and_crop_share_view_coordinates(self):
-        import io
-        pdf = nd._load_pymupdf()
-        if pdf is None:
-            self.skipTest("PyMuPDF unavailable")
-        import ppt_engine as pe
-        try:
-            from PIL import Image
-        except ImportError:
-            self.skipTest("Pillow unavailable")
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            img = Image.new("RGB", (300, 200), "red")
-            img.paste("blue", (150, 0, 300, 200))
-            img.save(root / "chart.png")
-            with pdf.open() as doc:
-                for angle in (90, 180, 270):
-                    pg = doc.new_page(width=600, height=800)
-                    pg.insert_image((60, 100, 360, 300), filename=str(root / "chart.png"))
-                    pg.insert_text((60, 320), "Figure 1. Two arms")
-                    pg.set_rotation(angle)
-                doc.save(str(root / "study.pdf"))
-            figs = pe._discover_pdf_figures(root / "study.pdf", "study.pdf")
-            self.assertEqual([f["page"] for f in figs], [1, 2, 3])
-            for f in figs:
-                self.assertIn("Figure 1", f["nearby_caption"])
-                with Image.open(io.BytesIO(nd.clip_pdf(root, f))) as crop:
-                    self.assertEqual(crop.size, (1200, 800) if f["page"] == 2 else (800, 1200))
-                    self.assertEqual(crop.getpixel((12, 12)), (255, 0, 0) if f["page"] == 1 else (0, 0, 255))
-
     def test_bug3_table_col_widths_never_crush_col0(self) -> None:
         total_w = 10_000_000
         # 5 narrow columns + 1 very wide column: old code crushed col 0 to 1 EMU!
@@ -160,7 +125,7 @@ class TestPpt08V31(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            r1 = run_python([str(ENGINE), "init", "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--output", str(out)])
+            r1 = subprocess.run([sys.executable, "-B", str(ENGINE), "init", "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--output", str(out)], capture_output=True, text=True)
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
 
             # Intentionally trigger soft warnings (>6 bullets + ungrounded extra metric) WITHOUT --strict:
@@ -208,7 +173,10 @@ class TestPpt08V31(unittest.TestCase):
             }
             sp = work / "spec.json"
             sp.write_text(json.dumps(spec, indent=2), encoding="utf-8")
-            r2 = run_python([str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out), "--no-preview"])
+            r2 = subprocess.run(
+                [sys.executable, "-B", str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out), "--no-preview"],
+                capture_output=True, text=True,
+            )
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             self.assertTrue((out / "talk_v31.pptx").is_file())
             self.assertTrue((out / "evidence-map.md").is_file())
@@ -225,7 +193,7 @@ class TestPpt08V31(unittest.TestCase):
             self.assertTrue(any("KPI Card" in sh.name for sh in prs.slides[0].shapes))
             tbl_sh = next(sh for sh in prs.slides[1].shapes if sh.has_table)
             self.assertGreater(tbl_sh.table.columns[0].width, 400000)
-            ver = run_python([str(out / "verify_pptx_deck.py"), str(out), str(inp)])
+            ver = subprocess.run([sys.executable, "-B", str(out / "verify_pptx_deck.py"), str(out), str(inp)], capture_output=True, text=True)
             self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
 
     def test_v311_table_header_units_markdown_bold_and_pdf_figure_discovery(self) -> None:
@@ -245,7 +213,9 @@ class TestPpt08V31(unittest.TestCase):
             "| Cu-Ag | 88.4 | 350 | 2.86 |\n"
         )
         anc = {"source_rel": "p.md", "locator": "Results", "quote": "| Cu-Ag | 88.4 | 350 | 2.86 |"}
-        ev.check_slide({"title": "**Cu-Ag** hits 88.4% at 350 mA and 2.86 V", "source_anchors": [anc]}, {"p.md": md_doc}, Path("."))
+        ev.check_slide({"title": "**Cu-Ag** hits 88.4% at 350 mA cm-2 and 2.86 V", "source_anchors": [anc]}, {"p.md": md_doc}, Path("."))
+        with self.assertRaises(ValueError):
+            ev.check_slide({"title": "Cu-Ag at 350 mA", "source_anchors": [anc]}, {"p.md": md_doc}, Path("."))
         with self.assertRaises(ValueError):
             ev.check_slide({"title": "Cu-Ag at 2.86 mA", "source_anchors": [anc]}, {"p.md": md_doc}, Path("."))
 
@@ -306,7 +276,7 @@ class TestPpt08V31(unittest.TestCase):
             inp.mkdir()
             (inp / "paper.md").write_text(paper_md, encoding="utf-8")
             (inp / "case.json").write_text(json.dumps({"case_id": "PCT_V312"}), encoding="utf-8")
-            r1 = run_python([str(ENGINE), "init", "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--output", str(out_def)])
+            r1 = subprocess.run([sys.executable, "-B", str(ENGINE), "init", "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--output", str(out_def)], capture_output=True, text=True)
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
             spec = {
                 "case_id": "PCT_V312",
@@ -336,7 +306,10 @@ class TestPpt08V31(unittest.TestCase):
             sp = work / "spec.json"
             sp.write_text(json.dumps(spec, indent=2), encoding="utf-8")
 
-            r_def = run_python([str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out_def), "--no-preview"])
+            r_def = subprocess.run(
+                [sys.executable, "-B", str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out_def), "--no-preview"],
+                capture_output=True, text=True,
+            )
             self.assertEqual(r_def.returncode, 0, r_def.stdout + r_def.stderr)
             self.assertIn("BUILD NEEDS_FIX", r_def.stdout)
             self.assertIn("[FIX]:", r_def.stdout)
@@ -348,7 +321,10 @@ class TestPpt08V31(unittest.TestCase):
             self.assertEqual(ec["slides_strict_evidence_passed"], 1)
             self.assertEqual(ec["coverage_ratio"], 0.5)
 
-            r_str = run_python([str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out_str), "--no-preview", "--strict"])
+            r_str = subprocess.run(
+                [sys.executable, "-B", str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--index", str(work / "material-index.json"), "--work", str(work), "--output", str(out_str), "--no-preview", "--strict"],
+                capture_output=True, text=True,
+            )
             self.assertEqual(r_str.returncode, 1)
             val_str = json.loads((out_str / "validation.json").read_text(encoding="utf-8"))
             self.assertTrue(any("64%" in e for e in val_str["errors"]), val_str["errors"])

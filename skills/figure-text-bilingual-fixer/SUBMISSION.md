@@ -1,18 +1,20 @@
-# 科研绘图·文字修正与中英双语排版（v4.1.1）
+# 科研绘图文字修正与中英双语排版 · v5.0.0
 
-## 好任务
+技能名称：`figure-text-bilingual-fixer`（科研绘图 G04）
 
-科研图片中的拼写错字、科学符号/单位失真、短标签改长标签以及中文/英文/中英双语排版，极易在直接调用生图模型时产生非目标区 VAE 漂移、语言串改、汉字笔画粘连或科学单位断行。本 Skill 在保持轻量三脚本与非阻断收敛的基础上，建立面向平台图像编辑模型的确定性提示词/修复编译与 3× 放大逐标签闭环核验，兼顾复杂科研图高质量改字与非目标图形零破坏。
+## 核心定位
 
-## 好作品
+回归并夯实实测最高分（v2.0.0 / v4.0.0）的极简 3 步双轨架构（`init` → 轨道 A `composite` / 轨道 B `typeset.py` → `build` + `verify`），严格摒弃多阶段 `prompt`/`observations` 冗余命令与跨字体基线混排，面向科研图稿文字纠错、科学单位排版与中文/英文/双语交付提供零漂移质量护栏。
 
-以 [SKILL.md](SKILL.md) 为入口，由 `scripts/label_fix_guard.py`、`scripts/typeset.py` 与 `scripts/core_guardrails.py` 协同实现：
-1. **0–1000 归一化定位与确定性提示词编译（`init` + `prompt`）**：自动生成仅供读坐标的 0–1000 网格参考图 `grid_overlay.png`；`prompt --mode edit` 编译含画布/纵横比锁、严格语言锁、0–1000 坐标与安全扩展方向、难字/科学符号单点强调及原子科学单元禁断行的提示词（>8 标签自动提示 `--subset` 分批）；`prompt --mode repair` 读取 `observations.json`，锁定全部已通过标签并仅定向修复失败项。
-2. **量化差异热图、3× 放大逐标签裁切与零漂移回贴（`inspect` + `composite`）**：输出 `diff_heatmap.png`、`diff_metrics.json`（`outside_changed_pixels`/`pct`/`luma_corr`/`mae`/`ssim`）、3× 放大 `audit_sheet.png` 及逐条 `crops/<id>_compare.png` 供真实读字；`composite` / `guard-composite` 数学保证 `outside_changed_pixels == 0`。
-3. **次选确定性排版与洁净交付（`typeset.py` + `build`）**：保留不可拆分科学单元换行（`1.20×10⁻³ mW`、`5.0 × 10⁻³ mol L⁻¹`、`p < 0.001`、`95% CI`）、中位底色采样与 CJK/符号字形回退作为纯色单点次选；`build` 自动清理 `/app/output/` 临时草稿与错误语言副本，交付精确契约目标图片、`label_verification.json`、`label_verification.md`、`labels_check.json`、`verify_labels_fix.py` 与 `result.json`。
+## v5.0.0 精准打磨
 
-## 好效果
+1. **单字体科学记号与符号回退安全**：保留原子不可拆分科学记号折行（`10 mA cm⁻²`、`5.0 × 10⁻³ mol L⁻¹`、`18.3 ± 0.5 mW`、`p < 0.001`、`95% CI`、`n = 12`）、框边中位底色自动采样与 `rotate_degrees`；新增单字体 cmap 实证的 `−`（U+2212 → `-`）与 `µ`/`μ` 同字体安全回退，彻底避免豆腐块且严禁跨字体混排。
+2. **零漂移羽化回贴与逐框/保护区实测指标**：`composite` / `guard-composite` 同步写出 `composite_report.json` 与 `composite-report.json`（构建阶段双向兼容），实测报告 `per_box_metrics`、`outside_changed_pixels == 0`、`mae`、`ssim` 与 `protected_drift`（`zero_drift`），并生成含 **3× 放大前后对比条** 的 `audit_sheet.png`。
+3. **契约对齐、可选字段韧性与 `/app/output` 语言锁洁净**：`build` 恒稳输出含布尔 `passed` 的 `validation.json` 且不因可选字段缺失崩溃；自动对齐 `output_contract` 图片名、生成 `labels_check.json`、`label_verification.json/.md` 与 `result.json`，自动清理草稿与错语副本。
 
-全部验证基于本地合成科研图离线完成（0 失败、0 跳过）：
-- 覆盖 0–1000 网格生成、`prompt --mode edit` / `--mode repair` / `--subset` 与 `multi_pass_recommended` 标志、`inspect` 差异热图与 3× 逐标签裁切、`composite` 零漂移回贴（`outside_changed_pixels == 0`）、Track B 科学单元不断行与中位底色采样、`/app/output` 杂图与错误语言副本自动清理、完整核验报告及 10 项反作弊消融探针。
-- 限制说明：复杂视觉排版与汉字笔画质量仍须通过 3× 放大裁切图逐条目视实读确认。
+## 离线验证
+
+- 单元测试：`python3 -B -m unittest discover -s tests -v`
+- 对抗消融：`python3 -B benchmarks/run_ablation.py`
+
+详见 [SKILL.md](SKILL.md)、[README.md](README.md) 与 [REVIEWER_GUIDE.md](REVIEWER_GUIDE.md)。

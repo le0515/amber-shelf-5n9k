@@ -1,17 +1,15 @@
-# 学术演示稿模板适配引擎（`slide-template-adapter` v4.1.1）
+# 学术演示稿模板适配引擎（`slide-template-adapter` v5.0.0）
 
 ## 好任务
-研究者需要将已有组会稿迁入新的会议或机构模板（常伴随 4:3 ↔ 16:9 或窄画布尺寸变化与固定页眉/页脚横幅），或直接依据论文、数据表和实验原图套用目标模板新建演示稿。核心挑战在于既要严格继承目标母版与主题 XML、确保图文零出界零横幅遮挡，又要 100% 保留原生图表（含内嵌工作簿）、合并单元格表格、图片裁切、组合图形、超链接与原有讲稿。
+研究者需要将已有组会稿迁入新的会议或机构模板（常伴随 4:3 ↔ 16:9 或窄画布尺寸变化、超大固定页眉/页脚横幅与文字越框），或直接依据论文、数据表和实验原图套用目标模板新建演示稿。核心挑战在于既要严格继承目标母版与主题 XML、确保图文零出界零页眉页脚遮挡，又要 100% 保留原生图表（含内嵌工作簿）、合并单元格表格、图片裁切、组合图形、超链接与原有讲稿。
 
 ## 好作品
-本 Skill 采用 `init → build + verify` 闭环（入口 [SKILL.md](SKILL.md)，操作细节见 [references/domain-rules.md](references/domain-rules.md)），v4.1.0 在高精度模板迁移引擎基础上完成四项关键升级：
-1. **双模式全场景覆盖**：
-   - **模式 A（源稿迁入模板）**：支持 `slides: []` 零配置全册自动迁移（自动对齐 `slide_count_target` 与目标版式）、显式 `slots`（`idx` 或归一化 `box`）精细重排，以及 `adapt_existing` 整页等比缩放；
-   - **模式 B（论文/数据套模板新建）**：省略 `starting_deck_rel` 直接基于论文、CSV 图表/表格和实验原图套用 `template_rel` 新建，保留模板原生页脚与页码，并同步享有窄画布收进与横幅避让保护。
-2. **窄画布越界收进与横幅避让**：完整保留经实测验证的 `fit_inherited_slots` 与 `_text_bands` 几何引擎，不修改目标母版/版式/主题 XML，将越界占位框仅在新建页局部收进画布并为上/下沿宽幅文字横幅留出实测安全带，实现图片 0 英寸出界与 0 横幅遮挡。
-3. **彻底消除误阻断与状态误降级**：清晰隔离真实结构性错误（缺源文件/模板、非法源页码、模板 XML 篡改、PPTX 损坏、契约必需文件缺失）与软性审阅提示（弱锚点、PDF 文本回读提示、缺本地预览等），健康成稿统一输出 `result.json["status"] == "completed"` 与清晰客观的适配摘要。
-4. **PyMuPDF 渲染后 PDF 几何审计与视觉对比**：接入 LibreOffice + PyMuPDF 实测每页渲染文本块与前景图碰撞及页边界裁切，将 `pdf_geometry` 与 `pdf_geometry_summary` 同步写入 `page-audit.json` 与 `template-adaptation-audit.json`，并输出 `before_after_diff.png` 与 `deck_contact_sheet.png`。
+本 Skill 采用 `init → build + verify` 闭环（入口 [SKILL.md](SKILL.md)，操作细节见 [references/domain-rules.md](references/domain-rules.md)），v5.0.0 在高精度双模式模板适配引擎基础上完成四项关键升级：
+1. **真 PDF 整行页眉/页脚词框实测与防子串误判验真**：具备 LibreOffice 与 PyMuPDF 时，自动渲染空白目标版式并按词级边界框实测母版/版式固定页眉与页脚的真实渲染高度（精准捕获大字号换行溢出 XML 框的超大页眉），在新建页局部预留实测安全带；成稿后逐页按区域整行验真（严格拒绝正文子串误匹配与跨行碰撞），在 `--no-preview`/`--skip-preview` 或无预览容器下平滑回退至 XML 几何测量。
+2. **单次渲染后安全字号微调（带严格回退保护）**：初次构建与 PDF 渲染后，逐框实测标题、正文与表头的 PDF 字形边界框相对容器边界的溢出量；若检出越框且对象未锁定（`lock_size_ids`），执行**至多一次**有界降字号微调（严守 `>= 16pt` 标题 / `>= 11pt` 正文 / `>= 9.5pt` 表头安全下限），重渲染复测仅在溢出严格下降且无新增图文碰撞、无底线突破与页眉页脚零退化时采用，否则干净回退初稿并将建议写入 `warnings[]`。
+3. **双模式全场景与零自毁交付**：完整覆盖模式 A（`slides: []` 零配置全册自动迁移、显式 `slots`/`box` 与 `adapt_existing` 等比缩放）与模式 B（论文/CSV/原图套模板新建），严格隔离结构性错误与软告警，零页面暂缓，健康成稿统一输出 `result.json["status"] == "completed"`。
+4. **全链路审计与视觉对比**：输出 `before_after_diff.png`、`deck_contact_sheet.png`、`template-adaptation-audit.json` 与 `page-audit.json`（完整记录 `template_xml_changed == []`、`edge_band_probe`、`edge_text_verification`、`micro_refit` 与 `pdf_geometry_summary`）。
 
 ## 好效果
-- **全量回归与对抗消融**：离线单元测试覆盖 4:3 ↔ 16:9、窄画布/竖版越界收进、上下沿横幅避让、`slides: []` 零配置迁移、原生图表工作簿/合并表/图片裁切/组合图形/超链接/讲稿回读、模式 B 论文套模板新建、PyMuPDF 真实 PDF 几何审计及严格模式消融探针，100% 通过。
-- **真实渲染端到端实测**：在临时靶场完成真实 LibreOffice 导出 PDF + PyMuPDF 几何审计 + 前后对照图/联图生成，`result.json["status"] == "completed"` 且 `preflight_skill.py` 零错误零警告通过。
+- **全量回归与对抗消融**：离线单元测试覆盖 4:3 ↔ 16:9、窄画布/竖版越界收进、真 PDF 超大页眉词框实测与 XML 回退、整行页眉页脚防子串误判验真、单次字号微调接受与严格回退、字体下限与锁定保护、原生图表工作簿/合并表/图片裁切/组合图形/超链接/讲稿回读、模式 B 新建及严格模式消融探针，100% 通过。
+- **真实 LibreOffice + PyMuPDF 端到端实测**：在临时靶场完成含超大溢出页眉模板与溢出长标题/正文/表头的真实渲染全流程验证，实测捕获溢出页眉、单次微调消除越框、整行页眉页脚验真通过、`result.json["status"] == "completed"` 且 `preflight_skill.py` 零错误零警告通过。

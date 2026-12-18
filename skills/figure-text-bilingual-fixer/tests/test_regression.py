@@ -169,3 +169,4 @@ class Regression(unittest.TestCase):
             self.assertEqual(m.inspect_png(src,p/"out.png",[[10,10,260,80]])["outside_changed_pixels"],0)
             spec['labels'][0].update(erase_box=[30,30,300,50])
             with self.assertRaises(ValueError):t.compose(src,spec,p/"bad.png",clean)
+

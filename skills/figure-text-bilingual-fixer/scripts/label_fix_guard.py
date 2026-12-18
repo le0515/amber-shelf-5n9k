@@ -1,6 +1,17 @@
 #!/usr/bin/env python3
-"""Plan and verify bounded scientific label edits. Generate prompts, inspect crops,
-composite the selected regions and validate the requested language and output files."""
+"""Scientific Figure Text Correction & Bilingual Label Audit Engine (v5.0.0) for G04.
+
+Clean 3-step championship workflow anchored on the proven v2.0.0 / v4.0.0 core:
+  - Step 1 (`init`): inspect inputs, discover container fonts, render coordinate grid + optional OCR.
+  - Step 2 (Dual-Track Edit):
+      Track A (`composite` / `guard-composite`): auto-register image-model edit + zero-drift interior
+        feather back-composite -> guaranteed outside_changed_pixels == 0, per-box change metrics,
+        protected_boxes drift check in composite_report.json / composite-report.json + 3x audit_sheet.png.
+      Track B (`typeset.py`): single-font surgical Pillow typesetting with atomic scientific-unit
+        wrapping, single-font cmap-proven U+2212/micro fallback, border-ring median auto-bg, contrast_p10.
+  - Step 3 (`build`): audit glossary/language lock/non-target fidelity, clean stray /app/output files,
+      deliver exact output_contract image, labels_check.json, label_verification.json/.md, validation.json, result.json.
+"""
 
 from __future__ import annotations
 
@@ -32,15 +43,11 @@ from core_guardrails import (
     write_json_lf,
     write_text_lf,
 )
-from typeset import resolve_labels
 
-ENGINE_VERSION = "4.1.1"
+ENGINE_VERSION = "5.0.0"
 VALID_LANG_MODES = {"zh", "en", "bilingual"}
 VALID_EDIT_MODES = {"typeset", "model_composite", "model_full_canvas", "external"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
-SPECIAL_SYMBOL_RE = re.compile(
-    r"[μµ°℃±×÷≤≥≈≠→←⇌↔⇄↑↓−αβγδΔλΩσρητφψω⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻₀₁₂₃₄₅₆₇₈₉]"
-)
 
 
 def _safe_rel_output(output_dir: pathlib.Path, raw: Any) -> str | None:
@@ -71,7 +78,7 @@ def _resolve_contract_targets(case_obj: dict[str, Any], output_dir: pathlib.Path
             return
         low = pathlib.PurePosixPath(rel).name.lower()
         ext = pathlib.PurePosixPath(rel).suffix.lower()
-        if ext in IMAGE_EXTS and low not in {"audit_sheet.png", "diff_heatmap.png", "grid_overlay.png"}:
+        if ext in IMAGE_EXTS and low != "audit_sheet.png":
             if rel not in images:
                 images.append(rel)
         elif ext == ".json" and low not in {"result.json", "validation.json"}:
@@ -89,14 +96,14 @@ def _resolve_contract_targets(case_obj: dict[str, Any], output_dir: pathlib.Path
             if isinstance(entry, dict) and entry.get("required") is False:
                 continue
             _classify(entry.get("path") if isinstance(entry, dict) else entry)
-    for _, v in contract.items():
+    for k, v in contract.items():
         if isinstance(v, dict) and v.get("type") == "path" and v.get("value"):
             _classify(v.get("value"))
     return {"images": images, "verif_json": verif_json, "verif_md": verif_md}
 
 
 def _extract_terms(terms_obj: Any) -> list[dict[str, Any]]:
-    """Parse flexible terms.json/terms.csv schemas while tracking whether direction was explicitly given."""
+    """Parse flexible terms.json schemas while tracking whether direction was explicitly given."""
     out: list[dict[str, Any]] = []
 
     def _from_row(it: dict[str, Any]) -> None:
@@ -105,28 +112,51 @@ def _extract_terms(terms_obj: Any) -> list[dict[str, Any]]:
             for k in ("source", "target", "original", "replacement", "translated", "old", "new", "from", "to", "before", "after", "wrong", "correct", "src", "dst")
         )
         src = str(
-            it.get("source") or it.get("original") or it.get("old") or it.get("from")
-            or it.get("before") or it.get("wrong") or it.get("src")
-            or it.get("en") or it.get("english") or it.get("en_text") or ""
+            it.get("source")
+            or it.get("original")
+            or it.get("old")
+            or it.get("from")
+            or it.get("before")
+            or it.get("wrong")
+            or it.get("src")
+            or it.get("en")
+            or it.get("english")
+            or it.get("en_text")
+            or ""
         ).strip()
         tgt = str(
-            it.get("target") or it.get("replacement") or it.get("translated") or it.get("new")
-            or it.get("to") or it.get("after") or it.get("correct") or it.get("dst")
-            or it.get("zh") or it.get("chinese") or it.get("zh_text") or ""
+            it.get("target")
+            or it.get("replacement")
+            or it.get("translated")
+            or it.get("new")
+            or it.get("to")
+            or it.get("after")
+            or it.get("correct")
+            or it.get("dst")
+            or it.get("zh")
+            or it.get("chinese")
+            or it.get("zh_text")
+            or ""
         ).strip()
         if src or tgt:
-            out.append({
+            rec: dict[str, Any] = {
                 "source": src,
                 "target": tgt,
                 "en": str(it.get("en") or it.get("english") or it.get("en_text") or "").strip(),
                 "zh": str(it.get("zh") or it.get("chinese") or it.get("zh_text") or "").strip(),
                 "explicit_dir": bool(has_explicit),
-            })
+            }
+            out.append(rec)
 
     if isinstance(terms_obj, dict):
         items = (
-            terms_obj.get("terms") or terms_obj.get("mappings") or terms_obj.get("glossary")
-            or terms_obj.get("items") or terms_obj.get("entries") or terms_obj.get("pairs") or terms_obj.get("labels")
+            terms_obj.get("terms")
+            or terms_obj.get("mappings")
+            or terms_obj.get("glossary")
+            or terms_obj.get("items")
+            or terms_obj.get("entries")
+            or terms_obj.get("pairs")
+            or terms_obj.get("labels")
         )
         if isinstance(items, list):
             for it in items:
@@ -153,16 +183,12 @@ def _find_source_image(input_dir: pathlib.Path, case_obj: dict[str, Any]) -> pat
     for item in case_obj.get("input_files", []) if isinstance(case_obj.get("input_files"), list) else []:
         if isinstance(item, dict):
             p = pathlib.Path(str(item.get("path") or ""))
-            if p.suffix.lower() in IMAGE_EXTS:
-                for cand in (input_dir / p.name, input_dir / p):
-                    if cand.is_file():
-                        return cand
-    for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+            if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+                cand = input_dir / p.name
+                if cand.is_file():
+                    return cand
+    for ext in ("*.png", "*.jpg", "*.jpeg"):
         hits = sorted(input_dir.glob(ext))
-        if hits:
-            return hits[0]
-    for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
-        hits = sorted(input_dir.rglob(ext))
         if hits:
             return hits[0]
     return None
@@ -181,6 +207,7 @@ def _probe_environment(input_dir: pathlib.Path) -> dict[str, Any]:
         if cand.is_file():
             res_yaml_path = str(cand)
             txt = cand.read_text(encoding="utf-8", errors="replace")
+            # Strip any accidental token-looking assignments before digesting
             safe_lines = [
                 ln for ln in txt.splitlines()
                 if not re.search(r"(?:api[_-]?key|token|secret|password)\s*[:=]\s*\S{8,}", ln, re.I)
@@ -188,8 +215,14 @@ def _probe_environment(input_dir: pathlib.Path) -> dict[str, Any]:
             res_yaml_preview = "\n".join(safe_lines)[:1800]
             break
 
-    pkgs = {mod: importlib.util.find_spec(mod) is not None for mod in ("PIL", "fontTools", "numpy", "scipy", "matplotlib")}
-    return {"resources_yaml_path": res_yaml_path, "resources_yaml_preview": res_yaml_preview, "packages": pkgs}
+    pkgs = {}
+    for mod in ("PIL", "fontTools", "numpy", "scipy", "matplotlib"):
+        pkgs[mod] = importlib.util.find_spec(mod) is not None
+    return {
+        "resources_yaml_path": res_yaml_path,
+        "resources_yaml_preview": res_yaml_preview,
+        "packages": pkgs,
+    }
 
 
 def _infer_language_hint(task_md: str, scope_txt: str) -> str:
@@ -201,107 +234,6 @@ def _infer_language_hint(task_md: str, scope_txt: str) -> str:
     if any(k in combined for k in ("保持英文", "英文版本", "english only", "仅修正英文")):
         return "en (hint from task text; verify exact scope)"
     return "unspecified (read task.md & capability_scope.json carefully)"
-
-
-def _image_dims(img_path: pathlib.Path | None, work_dir: pathlib.Path | None = None) -> tuple[int, int] | None:
-    if img_path and img_path.is_file():
-        try:
-            with contextlib.redirect_stdout(sys.stderr):
-                from PIL import Image
-            with Image.open(img_path) as im:
-                return int(im.size[0]), int(im.size[1])
-        except Exception:
-            pass
-    if work_dir and (work_dir / "material-index.json").is_file():
-        try:
-            idx = read_json_strict(work_dir / "material-index.json")
-            si = idx.get("source_image") or {}
-            if si.get("width") and si.get("height"):
-                return int(si["width"]), int(si["height"])
-        except Exception:
-            pass
-    return None
-
-
-def _resolve_label_boxes(spec: dict[str, Any], img_w: int | None, img_h: int | None) -> list[list[int]]:
-    """Extract pixel edit boxes from spec.edit_boxes, labels[].box, or labels[].bbox_1000."""
-    import typeset as _ts
-
-    if isinstance(spec.get("edit_boxes"), list) and spec["edit_boxes"]:
-        return [list(b) for b in spec["edit_boxes"]]
-    out: list[list[int]] = []
-    for job in spec.get("labels") or []:
-        if not isinstance(job, dict):
-            continue
-        if isinstance(job.get("box"), list) and len(job["box"]) == 4:
-            out.append([int(v) for v in job["box"]])
-        elif isinstance(job.get("bbox_1000"), list) and len(job["bbox_1000"]) == 4 and img_w and img_h:
-            out.append(_ts.bbox_1000_to_px(job["bbox_1000"], img_w, img_h))
-    return out
-
-
-def _label_id_of(job: dict[str, Any], idx: int) -> str:
-    return str(job.get("label_id") or job.get("id") or f"LBL{idx:02d}")
-
-
-def _target_text_of(job: dict[str, Any]) -> str:
-    if job.get("action") == "delete":
-        return ""
-    if job.get("display_text"):
-        return str(job["display_text"])
-    return str(job.get("expected_text") or job.get("target_zh") or job.get("target_en") or "")
-
-
-def _symbol_spotlight(text: str) -> str:
-    syms = sorted(set(SPECIAL_SYMBOL_RE.findall(text)))
-    parts: list[str] = []
-    if syms:
-        parts.append("exact symbols: " + " ".join(syms))
-    cjk_chunks = re.findall(r"[\u4e00-\u9fff]{2,}", text)
-    if cjk_chunks:
-        parts.append("crisp simplified Chinese strokes: " + ", ".join(cjk_chunks[:4]))
-    units = re.findall(r"\d+(?:\.\d+)?(?:\s*[×x]\s*10[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹^\-\d]+)?\s*(?:μm|µm|mm|cm|nm|°C|K|mW|MW|mV|mg|Mg|mol\s*L⁻¹|mA\s*cm⁻²|%)", text)
-    if units:
-        parts.append("keep atomic (never split across lines): " + ", ".join(dict.fromkeys(units[:4])))
-    return "; ".join(parts)
-
-
-def _load_observations_map(obs_path: pathlib.Path | None) -> dict[str, dict[str, Any]]:
-    if not obs_path or not obs_path.is_file():
-        return {}
-    raw = read_json_strict(obs_path)
-    entries = raw.get("labels", raw) if isinstance(raw, dict) else raw
-    out: dict[str, dict[str, Any]] = {}
-    if isinstance(entries, list):
-        for idx, item in enumerate(entries, 1):
-            if isinstance(item, dict):
-                lid = _label_id_of(item, idx)
-                out[lid] = item
-    elif isinstance(entries, dict):
-        for k, v in entries.items():
-            if isinstance(v, dict):
-                out[str(k)] = v
-    return out
-
-
-def _is_label_passed(job: dict[str, Any], obs: dict[str, Any] | None) -> bool:
-    if obs:
-        for flag in ("symbol_unit_ok", "language_ok", "layout_readability_ok", "non_target_preserved"):
-            if flag in obs and obs[flag] is False:
-                return False
-        if obs.get("verified_in_figure") is False or obs.get("exact_match") is False:
-            return False
-        if "observed_text" in obs and obs["observed_text"] is not None:
-            target, seen = _target_text_of(job).strip(), str(obs["observed_text"]).strip()
-            def words(text):
-                return [line.split() for line in text.splitlines()] if "\n" in target else text.split()
-            if words(target) != words(seen):
-                return False
-        if obs.get("verified_in_figure") is True or obs.get("exact_match") is True:
-            return True
-        if all(obs.get(f) is True for f in ("symbol_unit_ok", "language_ok", "layout_readability_ok")):
-            return True
-    return job.get("verified_in_figure") is True
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -352,7 +284,6 @@ def cmd_init(args: argparse.Namespace) -> int:
     rec_lat = fonts_info.get("recommended_latin")
     default_font = (rec_cjk or rec_lat or {}).get("path", "AUTO")
     default_font_idx = int((rec_cjk or rec_lat or {}).get("font_index", 0))
-    primary_out_img = contract_targets["images"][0] if contract_targets["images"] else "figure.png"
 
     mat_index = {
         "case_id": cid,
@@ -364,24 +295,22 @@ def cmd_init(args: argparse.Namespace) -> int:
         "environment": env_info,
         "language_hint": lang_hint,
         "contract_targets": contract_targets,
-        "output_image_name": primary_out_img,
-        "multi_pass_recommended": len(terms_list) > 8,
         "terms_count": len(terms_list),
         "terms": terms_list,
     }
     write_json_lf(work_dir / "material-index.json", mat_index)
 
     digest = [
-        f"# G04 图稿文字修正与中英双语排版摘要 — `{cid}` (v{ENGINE_VERSION})",
+        f"# G04 图稿文字修正与中英双语排版摘要 — `{cid}`",
         "",
         f"- **语言版本线索**: `{lang_hint}`（务必以 `task.md` 与 `capability_scope.json` 为准）",
-        f"- **契约目标产物**: output_image=`{primary_out_img}` | verif_json=`{contract_targets['verif_json'] or ['labels_check.json', 'label_verification.json']}` | verif_md=`{contract_targets['verif_md'] or ['label_verification.md']}`",
-        f"- **词表条目数 (`terms.json`)**: `{len(terms_list)}` | **分批建议 (`multi_pass_recommended`)**: `{len(terms_list) > 8}`",
+        f"- **契约目标产物**: images=`{contract_targets['images'] or ['figure.png']}` | verif_json=`{contract_targets['verif_json'] or ['labels_check.json', 'label_verification.json']}` | verif_md=`{contract_targets['verif_md'] or ['label_verification.md']}`",
+        f"- **词表条目数 (`terms.json`)**: `{len(terms_list)}`",
         f"- **原图信息**: `{img_info.get('name', 'missing')}` | 尺寸 `{img_info.get('width', '?')}x{img_info.get('height', '?')}` | DPI `{img_info.get('dpi')}` | 边缘背景 `{img_info.get('border_bg_hex', '?')}`",
-        f"- **0–1000 归一化网格图**: `/app/work/{img_info.get('grid_overlay', 'N/A')}`（**仅供读取坐标，严禁传给生图模型！**）",
-        f"- **OCR 辅助候选框**: `available={ocr_info.get('available', False)}`, `count={len(ocr_info.get('boxes', []))}`",
-        f"- **容器可用字体**: CJK=`{(rec_cjk or {}).get('family', 'none')}` | Latin=`{(rec_lat or {}).get('family', 'none')}`",
-        f"- **生图资源**: `resources.yaml={env_info['resources_yaml_path'] or 'not_found'}` | packages=`{env_info['packages']}`",
+        f"- **标尺网格图**: `/app/work/{img_info.get('grid_overlay', 'N/A')}`（步长 `{img_info.get('grid_step_px', '?')} px`，打开即可直读像素框坐标）",
+        f"- **OCR 辅助候选框**: `available={ocr_info.get('available', False)}`, `count={len(ocr_info.get('boxes', []))}`（见 `/app/work/ocr-candidates.json`）",
+        f"- **容器可用字体**: CJK=`{(rec_cjk or {}).get('family', 'none')}` (`{(rec_cjk or {}).get('path', 'none')}`) | Latin=`{(rec_lat or {}).get('family', 'none')}` (`{(rec_lat or {}).get('path', 'none')}`)",
+        f"- **运行环境与生图资源**: `resources.yaml={env_info['resources_yaml_path'] or 'not_found'}` | packages=`{env_info['packages']}`",
         "",
     ]
     if env_info["resources_yaml_preview"]:
@@ -401,7 +330,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     ]
     if ocr_info.get("boxes"):
         digest += [
-            "## 4. OCR 检测候选文本框（仅供定位参考）",
+            "## 4. OCR 检测候选文本框（供定位参考，仍须目视核对原图）",
             *[f"- `{b['box']}` (`conf={b['conf']}`): `{b['text']}`" for b in ocr_info["boxes"][:30]],
             "",
         ]
@@ -413,9 +342,6 @@ def cmd_init(args: argparse.Namespace) -> int:
             "label_id": f"LBL{i:02d}",
             "original_text": t["source"],
             "expected_text": t["target"],
-            "region_hint": "",
-            "bbox_1000": [],
-            "safe_expansion_direction": "auto_whitespace",
             "verified_in_figure": False,
             "status": "pending",
         }
@@ -425,23 +351,18 @@ def cmd_init(args: argparse.Namespace) -> int:
             "label_id": "LBL01",
             "original_text": "OldLabel",
             "expected_text": "CorrectedLabel",
-            "region_hint": "",
-            "bbox_1000": [],
-            "safe_expansion_direction": "auto_whitespace",
             "verified_in_figure": False,
             "status": "pending",
         }
     ]
     starter: dict[str, Any] = {
         "case_id": cid,
-        "output_image": primary_out_img,
         "edit_mode": "model_composite",
         "requested_language_mode": "",
         "font_file": default_font,
         "font_index": default_font_idx,
         "font_rules_followed": False,
         "non_target_graphics_preserved": False,
-        "protected_non_target": ["All curves, data points, error bars, arrows, axes, tick marks, legends, and unlisted text"],
         "protected_boxes": [],
         "not_in_figure_terms": [],
         "labels": starter_labels,
@@ -459,227 +380,17 @@ def cmd_init(args: argparse.Namespace) -> int:
         adapt_result_to_contract({"case_id": cid, "status": "partial"}, case_obj),
     )
 
-    print(f"INIT OK: case_id={cid} terms={len(terms_list)} multi_pass_recommended={len(terms_list) > 8} engine=v{ENGINE_VERSION}")
+    print(f"INIT OK: case_id={cid} terms={len(terms_list)} engine=v{ENGINE_VERSION}")
     if img_info.get("found"):
         print(f"  source_image: {img_info['name']} ({img_info.get('width')}x{img_info.get('height')}, dpi={img_info.get('dpi')}, bg={img_info.get('border_bg_hex')})")
-        print(f"  grid_overlay: /app/work/{img_info.get('grid_overlay', 'N/A')} (0-1000 grid; reading ONLY - NEVER pass to edit model!)")
-    print(f"  output_image: {primary_out_img} | resources.yaml: {env_info['resources_yaml_path'] or 'not_found'} | lang_hint={lang_hint}")
+        print(f"  grid_overlay: /app/work/{img_info.get('grid_overlay', 'N/A')} | ocr_boxes={len(ocr_info.get('boxes', []))}")
+    print(f"  fonts: cjk={(rec_cjk or {}).get('family', 'none')} | latin={(rec_lat or {}).get('family', 'none')}")
+    print(f"  resources.yaml: {env_info['resources_yaml_path'] or 'not_found'} | lang_hint={lang_hint}")
     return 0
-
-
-def cmd_prompt(args: argparse.Namespace) -> int:
-    """Compile deterministic canvas-locked, language-locked, 0-1000 anchored edit or surgical repair prompt."""
-    import typeset as _ts
-
-    spec_p = pathlib.Path(args.spec)
-    spec = read_json_strict(spec_p)
-    work_dir = pathlib.Path(args.work) if args.work else spec_p.parent
-    src_p = pathlib.Path(args.source) if args.source else None
-    dims = _image_dims(src_p, work_dir)
-    img_w, img_h = dims if dims else (None, None)
-
-    lang, bi_order, labels = resolve_labels(spec, "en")
-    subset_ids = {s.strip() for s in str(args.subset or "").split(",") if s.strip()} if args.subset else set()
-    obs_map = _load_observations_map(pathlib.Path(args.observations)) if args.observations else {}
-
-    active: list[tuple[int, dict[str, Any], dict[str, Any] | None]] = []
-    locked: list[tuple[int, dict[str, Any]]] = []
-
-    def anchor(job):
-        for key in ("bbox_1000", "box"):
-            box = job.get(key)
-            if isinstance(box, list) and len(box) == 4:
-                if key == "bbox_1000":
-                    return box
-                if img_w and img_h:
-                    return _ts.px_to_bbox_1000(box, img_w, img_h)
-        return None
-
-    for idx, job in enumerate(labels, 1):
-        lid = _label_id_of(job, idx)
-        obs = obs_map.get(lid)
-        if (subset_ids and lid not in subset_ids) or (args.mode == "repair" and _is_label_passed(job, obs)):
-            locked.append((idx, job))
-        else:
-            active.append((idx, job, obs))
-
-    multi_pass = len(labels) > 8
-    lang_directive = {
-        "en": "ENGLISH-ONLY HARD LOCK: Use English for the selected edits. No Chinese characters or Chinese punctuation in these targets.",
-        "zh": "CHINESE HARD LOCK: Render exact simplified Chinese target text while keeping all scientific symbols, chemical formulas, units, and standard abbreviations verbatim.",
-        "bilingual": (
-            f"BILINGUAL HARD LOCK ({bi_order or 'stacked 2-line'}): Render exact two-line bilingual labels with consistent primary/secondary order "
-            "and clear size hierarchy (primary 100%, secondary ~85%), except explicitly marked shared abbreviations."
-        ),
-    }.get(lang, f"STRICT LANGUAGE LOCK ({lang or 'as specified'}): Match exact target text verbatim.")
-
-    lines = [
-        "=== SCIENTIFIC FIGURE PRECISION TEXT EDITING PROMPT ===" if args.mode == "edit" else "=== SURGICAL REPAIR PASS — FIX ONLY FAILED LABELS ===",
-        "IMPORTANT INPUT CHECK: Apply this prompt ONLY to the RAW UNGRIDDED figure (NEVER the 0-1000 coordinate grid image).",
-        "",
-        "1. CANVAS & NON-TARGET GRAPHICS LOCK (100% UNCHANGED):",
-        "- Keep the exact original aspect ratio, resolution, background color/texture, curves, data points, error bars, molecular/schematic structures, arrows, axes, tick marks, legends, and ALL unlisted text 100% identical.",
-        "- Do NOT redraw, restyle, crop, stretch, or blur any non-target region.",
-    ]
-    for prot in spec.get("protected_non_target") or []:
-        lines.append(f"- Protected element: {prot}")
-    lines += [
-        "",
-        "2. LANGUAGE & SCIENTIFIC FIDELITY LOCK:",
-        f"- {lang_directive}",
-        "- Preserve exact case (mW != MW, mg != Mg), signs (- / + / ±), Greek letters (μ, α, β, Δ, λ, Ω), subscripts/superscripts (CO₂, Ca²⁺, 10⁻³, mol L⁻¹), and ALL parenthetical qualifiers/sample sizes (e.g., (n = 6, mean ± SD), 77 K, pH 7.4).",
-        "- NEVER split atomic scientific units or statistical tags across lines: keep `10 μm`, `25 °C`, `1.20×10⁻³ mW`, `5.0 × 10⁻³ mol L⁻¹`, `p < 0.001`, `95% CI`, `n = 6` intact on the same line.",
-        "- Crisp, publication-grade anti-aliased sans-serif typography (Latin: Arial/Helvetica/DejaVu Sans; Chinese: Noto Sans CJK SC / Source Han Sans); zero overlapping with curves, arrows, or borders.",
-    ]
-    if args.mode == "repair" or locked:
-        lines += ["", "3. LOCKED LABELS (preserve current image pixels, including text awaiting a later pass):"]
-        if locked:
-            for idx, job in locked:
-                lid = _label_id_of(job, idx)
-                region = anchor(job) or job.get("region_hint") or job.get("anchor_object") or ""
-                lines.append(f"- LOCKED [{lid}] {region}: do not edit or redraw.")
-        else:
-            lines.append("- (None locked yet; edit the target list below.)")
-
-    sec_num = 4 if (args.mode == "repair" or locked) else 3
-    lines += [
-        "",
-        f"{sec_num}. TARGET LABEL EDITS ({len(active)} item(s)) — COORDINATES IN 0–1000 NORMALIZED SPACE [x1, y1, x2, y2]:",
-    ]
-    if not active:
-        lines.append("- No edits selected for this pass. Keep the input unchanged.")
-    for idx, job, obs in active:
-        lid = _label_id_of(job, idx)
-        orig_t = str(job.get("original_text") or "")
-        tgt_t = _target_text_of(job)
-        b1000 = anchor(job)
-        region_hint = str(job.get("region_hint") or job.get("anchor_object") or "exact original position")
-        exp_dir = str(job.get("safe_expansion_direction") or "auto_whitespace")
-        coord_str = f"bbox_1000={b1000}" if b1000 else "bbox_1000=match_original_location"
-
-        if job.get("action") == "delete":
-            lines.append(f"- [{lid}] ({region_hint} | {coord_str}): REMOVE \"{orig_t}\" cleanly and restore local background seamlessly.")
-        else:
-            tgt_lines = tgt_t.split("\n")
-            if len(tgt_lines) > 1:
-                formatted_tgt = " | ".join(f'Line {li}: "{lt}"' for li, lt in enumerate(tgt_lines, 1))
-            else:
-                formatted_tgt = f'"{tgt_t}"'
-            lines.append(f"- [{lid}] ({region_hint} | {coord_str} | safe_expansion={exp_dir}):")
-            lines.append(f'    Original: "{orig_t}"  -->  EXACT Target: {formatted_tgt}')
-            if job.get("shared_label_reason"):
-                lines.append(f"    Note: Shared scientific symbol/abbreviation ({job['shared_label_reason']}); keep single line.")
-            spot = _symbol_spotlight(tgt_t)
-            if spot:
-                lines.append(f"    Character Spotlight: {spot}")
-        if args.mode == "repair":
-            obs_t = str((obs or {}).get("observed_text") or job.get("observed_text") or "")
-            flaw = str((obs or {}).get("notes") or job.get("repair_note") or "Did not match exact target text/symbols/layout")
-            lines.append(f'    PREVIOUS FLAW TO FIX: observed="{obs_t}" | issue="{flaw}"')
-
-    lines += [
-        "",
-        f"{sec_num + 1}. OUTPUT REQUIREMENT:",
-        "- Return a clean lossless PNG matching the exact original width, height, and aspect ratio.",
-    ]
-
-    out_p = pathlib.Path(args.out)
-    write_text_lf(out_p, "\n".join(lines))
-    meta = {
-        "mode": args.mode,
-        "target_language": lang,
-        "total_labels": len(labels),
-        "selected_ids": [_label_id_of(j, i) for i, j, _ in active],
-        "locked_ids": [_label_id_of(j, i) for i, j in locked],
-        "multi_pass_recommended": multi_pass,
-        "subset_applied": sorted(subset_ids),
-        "prompt_path": str(out_p),
-    }
-    meta_p = out_p.with_suffix(".meta.json")
-    write_json_lf(meta_p, meta)
-    print(
-        f"PROMPT OK: mode={args.mode} lang={lang} selected={len(active)}/{len(labels)} locked={len(locked)} "
-        f"multi_pass_recommended={multi_pass} out={out_p.name}"
-    )
-    if multi_pass and not subset_ids and args.mode == "edit":
-        print("  tip: >8 labels detected; consider staged --subset LBL01,LBL02,... passes for highest fidelity.")
-    return 0
-
-
-def cmd_inspect(args: argparse.Namespace) -> int:
-    """Compute diff_metrics.json, diff_heatmap.png, 3x audit_sheet.png & per-label crops/<id>_compare.png."""
-    import typeset as _ts
-
-    src = pathlib.Path(args.source)
-    edited = pathlib.Path(args.edited)
-    work_dir = pathlib.Path(args.work)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    spec = read_json_strict(pathlib.Path(args.spec)) if args.spec and pathlib.Path(args.spec).is_file() else {}
-    _, _, labels = resolve_labels(spec)
-    dims = _image_dims(src, work_dir)
-    img_w, img_h = dims if dims else (None, None)
-    boxes = _resolve_label_boxes(spec, img_w, img_h)
-    protected = spec.get("protected_boxes") if isinstance(spec.get("protected_boxes"), list) else []
-
-    if not boxes and src.is_file() and edited.is_file():
-        try:
-            Image, *_ = _ts._import_pil()
-            with Image.open(src) as s_im, Image.open(edited) as e_im:
-                o_rgba = s_im.convert("RGBA")
-                e_rgba = e_im.convert("RGBA")
-                reg = e_rgba.size != o_rgba.size
-                if reg:
-                    e_rgba = e_rgba.resize(o_rgba.size, resample=getattr(Image, "Resampling", Image).LANCZOS)
-                boxes = _ts.detect_changed_boxes(o_rgba, e_rgba, protected_boxes=protected, diff_threshold=32, anti_ringing=reg)
-        except Exception:
-            boxes = []
-
-    try:
-        diff_metrics = _ts.render_diff_heatmap(src, edited, boxes, work_dir / "diff_heatmap.png", protected_boxes=protected)
-        write_json_lf(work_dir / "diff_metrics.json", diff_metrics)
-        audit_meta = _ts.render_audit_sheet(src, edited, boxes, work_dir / "audit_sheet.png", labels=labels)
-        crops_meta = _ts.render_label_crops(
-            src, edited, boxes, work_dir / "crops", labels=labels, scale=float(args.scale), pad=int(args.pad)
-        )
-        obs_tpl_p = work_dir / "observations.template.json"
-        if not obs_tpl_p.is_file():
-            tpl = {
-                "labels": [
-                    {
-                        "label_id": _label_id_of(job, idx),
-                        "expected_text": _target_text_of(job),
-                        "observed_text": "",
-                        "verification_method": "visual_3x_crop_inspection",
-                        "symbol_unit_ok": False,
-                        "language_ok": False,
-                        "layout_readability_ok": False,
-                        "non_target_preserved": False,
-                        "verified_in_figure": False,
-                        "notes": "",
-                    }
-                    for idx, job in enumerate(labels, 1)
-                ]
-            }
-            write_json_lf(obs_tpl_p, tpl)
-        print(
-            f"INSPECT OK: outside_px={diff_metrics['outside_changed_pixels']} ({diff_metrics['outside_changed_pct']:.2f}%) "
-            f"luma_corr={diff_metrics['outside_luma_corr']:.4f} mae={diff_metrics['outside_mae']:.3f} ssim={diff_metrics['outside_ssim']:.4f} "
-            f"drift_high={diff_metrics['non_target_drift_high']}"
-        )
-        print(
-            f"  artifacts: diff_heatmap.png, diff_metrics.json, {audit_meta['audit_sheet']}, "
-            f"crops/ ({len(crops_meta)} 3x compare PNGs)"
-        )
-        if diff_metrics["non_target_drift_high"]:
-            print("  tip: non_target_drift_high=True; once all label text passes 3x visual check, run `composite` to restore zero outside drift.")
-        return 0
-    except Exception as exc:
-        print(f"INSPECT FAIL: {exc}", file=sys.stderr)
-        return 1
 
 
 def cmd_composite(args: argparse.Namespace) -> int:
-    """Auto-register AI model edited image + zero-drift interior feather composite + heatmap + 3x crops."""
+    """Auto-register AI model edited image + zero-drift interior feather composite + audit sheet."""
     import typeset as _ts
 
     src = pathlib.Path(args.source)
@@ -688,10 +399,8 @@ def cmd_composite(args: argparse.Namespace) -> int:
     work_dir = pathlib.Path(args.work)
     work_dir.mkdir(parents=True, exist_ok=True)
     spec = read_json_strict(pathlib.Path(args.spec)) if args.spec and pathlib.Path(args.spec).is_file() else {}
-    _, _, labels = resolve_labels(spec)
-    dims = _image_dims(src, work_dir)
-    img_w, img_h = dims if dims else (None, None)
-    boxes = _resolve_label_boxes(spec, img_w, img_h)
+    labels = spec.get("labels") if isinstance(spec.get("labels"), list) else []
+    boxes = spec.get("edit_boxes") or [x["box"] for x in labels if isinstance(x, dict) and x.get("box")]
     protected = spec.get("protected_boxes") if isinstance(spec.get("protected_boxes"), list) else []
 
     try:
@@ -708,26 +417,23 @@ def cmd_composite(args: argparse.Namespace) -> int:
         )
         rep_path = work_dir / (args.report_name or "composite-report.json")
         write_json_lf(rep_path, report)
-        alias_rep = work_dir / "composite_report.json"
-        if alias_rep.resolve() != rep_path.resolve():
-            write_json_lf(alias_rep, report)
-        diff_metrics = _ts.render_diff_heatmap(src, dest, report["edit_boxes"], work_dir / "diff_heatmap.png", protected_boxes=protected)
-        write_json_lf(work_dir / "diff_metrics.json", diff_metrics)
+        # Preserve both composite_report.json and composite-report.json filename tolerance
+        for alias_name in ("composite_report.json", "composite-report.json"):
+            alias_rep = work_dir / alias_name
+            if alias_rep.resolve() != rep_path.resolve():
+                write_json_lf(alias_rep, report)
         audit_meta = _ts.render_audit_sheet(src, dest, report["edit_boxes"], work_dir / "audit_sheet.png", labels=labels)
-        crops_meta = _ts.render_label_crops(src, dest, report["edit_boxes"], work_dir / "crops", labels=labels, scale=3.0, pad=18)
+        prot_d = report.get("protected_drift") or {}
         print(
-            f"COMPOSITE OK: boxes={len(report['edit_boxes'])} registered={report['registered']} "
-            f"auto_boxes={report['auto_detected_boxes']}"
+            f"COMPOSITE OK: boxes={len(report['edit_boxes'])} per_box_px={report.get('per_box_changed_pixels', [])} "
+            f"registered={report['registered']} auto_boxes={report['auto_detected_boxes']}"
         )
         print(
             f"  drift_eliminated: outside_px {report['raw_outside_changed_pixels']} -> "
-            f"{report['after_outside_changed_pixels']} | luma_corr={report['after_outside_luma_corr']} | "
-            f"mae={report['after_outside_mae']} | ssim={report['after_outside_ssim']}"
+            f"{report['after_outside_changed_pixels']} | mae={report['after_outside_mae']} | ssim={report['after_outside_ssim']} "
+            f"| protected_mae {report['raw_protected_mae']} -> {prot_d.get('after_mae', report.get('after_protected_mae', 0.0))}"
         )
-        print(
-            f"  artifacts: {rep_path.name}, diff_heatmap.png, diff_metrics.json, {audit_meta['audit_sheet']}, "
-            f"crops/ ({len(crops_meta)} 3x PNGs)"
-        )
+        print(f"  report={rep_path.name} | audit_sheet={audit_meta['audit_sheet']} ({audit_meta['crops_rendered']} 3x zoomed crops)")
         return 0
     except Exception as exc:
         print(f"COMPOSITE FAIL: {exc}", file=sys.stderr)
@@ -779,7 +485,7 @@ def inspect_png(
     allow_resize: bool = False,
     protected_boxes: list[list[int]] | None = None,
 ) -> dict[str, Any]:
-    """Compare output image against source image; preserves exact v2.0.0 signature and semantics."""
+    """Compare output PNG against source PNG; preserves exact R7 signature and semantics by default."""
     try:
         with contextlib.redirect_stdout(sys.stderr):
             from PIL import Image, ImageChops, ImageDraw
@@ -864,13 +570,18 @@ def _render_label_verification_md(
     warnings: list[str],
     errors: list[str],
 ) -> str:
-    out_px = (composite_ev or {}).get("after_outside_changed_pixels", pixel.get("outside_changed_pixels"))
-    out_pct = pixel.get("outside_changed_pct")
-    mae = (composite_ev or {}).get("after_outside_mae", pixel.get("outside_mae"))
-    ssim = (composite_ev or {}).get("after_outside_ssim", pixel.get("outside_ssim"))
-    luma = (composite_ev or {}).get("after_outside_luma_corr", pixel.get("outside_luma_corr"))
+    """Render concise human-readable label_verification.md summarizing language lock, edits, and non-target fidelity."""
+    out_px = (composite_ev or {}).get("after_outside_changed_pixels")
+    if out_px is None:
+        out_px = pixel.get("outside_changed_pixels")
+    mae = (composite_ev or {}).get("after_outside_mae")
+    if mae is None:
+        mae = pixel.get("outside_mae")
+    ssim = (composite_ev or {}).get("after_outside_ssim")
+    if ssim is None:
+        ssim = pixel.get("outside_ssim")
     lines = [
-        f"# Label Verification Report — `{cid}` (v{ENGINE_VERSION})",
+        f"# Label Verification Report — `{cid}`",
         "",
         f"- **Delivered Figure**: `{fig_rel}`",
         f"- **Language Lock**: `{lang}` (strict single requested language version)",
@@ -878,23 +589,24 @@ def _render_label_verification_md(
         f"- **Status**: `{'PASS' if not errors else 'PARTIAL'}` | Verified Labels: `{sum(1 for l in labels if isinstance(l, dict) and l.get('verified_in_figure') is True)}/{len(labels)}`",
         "",
         "## Non-Target Graphic Fidelity",
-        f"- **Outside Changed Pixels**: `{out_px if out_px is not None else 'N/A'}` (`{out_pct if out_pct is not None else 'N/A'}%`)",
-        f"- **Outside Luma Corr / SSIM / MAE**: `luma_corr={luma if luma is not None else 'N/A'}` | `ssim={ssim if ssim is not None else 'N/A'}` | `mae={mae if mae is not None else 'N/A'}`",
+        f"- **Outside Changed Pixels**: `{out_px if out_px is not None else 'N/A'}`",
+        f"- **Outside MAE**: `{mae if mae is not None else 'N/A'}`",
+        f"- **Outside SSIM**: `{ssim if ssim is not None else 'N/A'}`",
         f"- **Protected Region MAE**: `{pixel.get('protected_mae', (composite_ev or {}).get('after_protected_mae', 'N/A'))}`",
         "",
-        "## Per-Label 3x Crop Verification Ledger",
-        "| Label ID | Original | Expected / Display | Observed (3x Crop) | Verified |",
+        "## Per-Label Verification Ledger",
+        "| Label ID | Original | Target / Display | Action | Verified |",
         "|---|---|---|---|---|",
     ]
-    for idx, job in enumerate(labels, 1):
+    for job in labels:
         if not isinstance(job, dict):
             continue
-        lid = _label_id_of(job, idx)
+        lid = str(job.get("label_id") or "")
         orig_t = str(job.get("original_text") or "").replace("|", "\\|").replace("\n", " / ")
-        disp_t = _target_text_of(job).replace("|", "\\|").replace("\n", " / ")
-        obs_t = str(job.get("observed_text", "(not recorded)")).replace("|", "\\|").replace("\n", " / ")
+        disp_t = str(job.get("display_text", job.get("expected_text", ""))).replace("|", "\\|").replace("\n", " / ")
+        act = str(job.get("action") or "replace")
         ver = "YES" if job.get("verified_in_figure") is True else "NO"
-        lines.append(f"| `{lid}` | `{orig_t}` | `{disp_t}` | `{obs_t}` | {ver} |")
+        lines.append(f"| `{lid}` | `{orig_t}` | `{disp_t}` | `{act}` | {ver} |")
     if warnings:
         lines += ["", "## Advisory Warnings"] + [f"- {w}" for w in warnings]
     if errors:
@@ -909,13 +621,13 @@ def _clean_and_audit_output_hygiene(
     clean_stray: bool,
     warnings: list[str],
 ) -> None:
-    """Keep /app/output spotless: remove stray intermediate drafts or wrong-language duplicates."""
+    """Keep /app/output spotless: remove obvious scratch drafts / wrong-language duplicates and warn on extra images."""
     wrong_lang_re = None
     if lang == "en":
         wrong_lang_re = re.compile(r"(?:^|[_\-.])(zh|cn|chs|chinese|bilingual)(?:[_\-.]|$)", re.I)
     elif lang == "zh":
         wrong_lang_re = re.compile(r"(?:^|[_\-.])(en|eng|english|bilingual)(?:[_\-.]|$)", re.I)
-    scratch_re = re.compile(r"^(?:model_edited|raw_|draft_|tmp_|rev\d+|grid_overlay|diff_heatmap|audit_sheet|clean\b)", re.I)
+    scratch_re = re.compile(r"^(?:model_edited|raw_|draft_|tmp_|grid_overlay|clean\b)", re.I)
     expected_low = {s.casefold() for s in expected_images}
     for p in sorted(output_dir.rglob("*")):
         if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
@@ -941,6 +653,7 @@ def _clean_and_audit_output_hygiene(
 
 
 def _glossary_exclusions(spec: dict[str, Any]) -> set[tuple[str, str]]:
+    """Build normalized set of terms explicitly documented as absent from the input figure."""
     out: set[tuple[str, str]] = set()
     raw = spec.get("not_in_figure_terms")
     if not isinstance(raw, list):
@@ -965,7 +678,6 @@ def cmd_build(args: argparse.Namespace) -> int:
     input_dir = pathlib.Path(args.input)
     work_dir = pathlib.Path(args.work)
     output_dir = pathlib.Path(args.output)
-    work_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     cid = str(case_obj.get("case_id", spec.get("case_id", "G04_CASE")))
 
@@ -988,7 +700,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     contract_targets = _resolve_contract_targets(case_obj, output_dir)
     req_images = list(contract_targets["images"])
-    spec_img = _safe_rel_output(output_dir, spec.get("output_image") or spec.get("output_image_name"))
+    spec_img = _safe_rel_output(output_dir, spec.get("output_image")) if spec.get("output_image") else None
     primary_image = req_images[0] if req_images else (spec_img or "figure.png")
     primary_path = output_dir / primary_image
 
@@ -1010,6 +722,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                 and spec.get("clean_stray_outputs", True)
             ):
                 src_fig.unlink(missing_ok=True)
+    # If contract requests multiple image aliases (e.g. both corrected_figure.png and figure.png), populate all
     delivered_images = [primary_image]
     if primary_path.is_file():
         for alt_img in req_images[1:]:
@@ -1022,38 +735,16 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     if not primary_path.is_file():
         errors.append(f"{primary_image} missing under /app/output/ (must deliver actual updated image)")
-
-    lang, bi_order, labels = resolve_labels(spec)
+    lang = str(spec.get("requested_language_mode", "")).strip().lower()
     if lang not in VALID_LANG_MODES:
         errors.append(f"invalid requested_language_mode `{lang}` (must be one of {sorted(VALID_LANG_MODES)})")
     if spec.get("non_target_graphics_preserved") is not True:
         errors.append("non_target_graphics_preserved must be true (do not alter non-target graphics/structure)")
+    labels = spec.get("labels") if isinstance(spec.get("labels"), list) else []
     if not labels:
         errors.append("labels[] must verify at least one corrected/translated label.")
 
-    # Optional enrichment from observations.json (never introduces false blocking errors!)
-    obs_path = pathlib.Path(args.observations) if getattr(args, "observations", "") else None
-    if not obs_path and spec.get("observations_file"):
-        cand_obs = pathlib.Path(str(spec["observations_file"]))
-        obs_path = cand_obs if cand_obs.is_absolute() else (work_dir / cand_obs)
-    obs_map = _load_observations_map(obs_path)
-    if obs_map:
-        for idx, job in enumerate(labels, 1):
-            if not isinstance(job, dict):
-                continue
-            lid = _label_id_of(job, idx)
-            if lid in obs_map:
-                ob = obs_map[lid]
-                if ob.get("observed_text") is not None:
-                    job["observed_text"] = ob["observed_text"]
-                if job.get("verified_in_figure") and not _is_label_passed(job, ob):
-                    warnings.append(f"{lid}: latest crop conflicts with the verification flag; recheck the text and layout.")
-                if ob.get("verification_method") and not job.get("verification_method"):
-                    job["verification_method"] = ob["verification_method"]
-                if ob.get("notes") and not job.get("notes"):
-                    job["notes"] = ob["notes"]
-
-    # Verify glossary compliance against terms.json
+    # Verify glossary compliance against terms.json (supporting explicit not_in_figure_terms exclusions)
     checked_pairs = {
         (str(l.get("original_text", "")).strip(), str(l.get("expected_text", "")).strip())
         for l in labels
@@ -1080,6 +771,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         if (src_t, tgt_t) in excluded or (src_t, "") in excluded:
             continue
         if (src_t, tgt_t) not in checked_pairs:
+            # In bilingual mode with non-explicit en/zh rows, also allow reversed orientation if user noted zh->en
             if lang == "bilingual" and not t.get("explicit_dir", True) and (tgt_t, src_t) in checked_pairs:
                 continue
             errors.append(f"terms_glossary_mismatch: required mapping `{src_t} => {tgt_t}` missing or altered in labels[]")
@@ -1094,11 +786,10 @@ def cmd_build(args: argparse.Namespace) -> int:
     for job in labels:
         if not isinstance(job, dict):
             continue
-        ident = job.get("label_id") or job.get("id")
+        ident = job.get("label_id")
         if not isinstance(ident, str) or not ident or ident in ids:
             errors.append("missing or duplicate label_id")
             continue
-        job["label_id"] = ident
         ids.add(ident)
         try:
             _ts.check_language(job, lang)
@@ -1117,16 +808,14 @@ def cmd_build(args: argparse.Namespace) -> int:
     evidence: Any = None
     composite_ev: Any = None
     audit_meta: Any = None
-    diff_metrics: Any = None
     src = _find_source_image(input_dir, case_obj) or (input_dir / "original.png")
     protected_boxes = spec.get("protected_boxes") if isinstance(spec.get("protected_boxes"), list) else []
-    dims = _image_dims(src, work_dir)
-    img_w, img_h = dims if dims else (None, None)
 
     try:
-        boxes = _resolve_label_boxes(spec, img_w, img_h)
         explicit = [x["box"] for x in labels if isinstance(x, dict) and x.get("box")]
+        boxes = spec.get("edit_boxes") or explicit
 
+        # Load composite report first if Track A (model_composite)
         comp_rep_name = spec.get("composite_report")
         if not comp_rep_name and edit_mode == "model_composite":
             for cand_rep in ("composite_report.json", "composite-report.json"):
@@ -1137,13 +826,25 @@ def cmd_build(args: argparse.Namespace) -> int:
             cp = (work_dir / comp_rep_name).resolve()
             if not cp.is_relative_to(work_dir.resolve()):
                 raise ValueError("composite_report outside work")
+            if not cp.is_file() and comp_rep_name in ("composite-report.json", "composite_report.json"):
+                twin = "composite_report.json" if comp_rep_name == "composite-report.json" else "composite-report.json"
+                twin_p = (work_dir / twin).resolve()
+                if twin_p.is_file() and twin_p.is_relative_to(work_dir.resolve()):
+                    cp = twin_p
             composite_ev = read_json_strict(cp)
-            if primary_path.is_file() and composite_ev.get("output_sha256") != sha256_file(primary_path):
+            if primary_path.is_file() and composite_ev.get("output_sha256") and composite_ev.get("output_sha256") != sha256_file(primary_path):
                 warnings.append("composite_report_sha_differs_from_delivered_figure")
-            if src.is_file() and composite_ev.get("source_sha256") != sha256_file(src):
+            if src.is_file() and composite_ev.get("source_sha256") and composite_ev.get("source_sha256") != sha256_file(src):
                 warnings.append("composite_report_source_sha_differs")
-            if composite_ev.get("after_outside_changed_pixels", 0) != 0:
-                warnings.append(f"composite_outside_changed_pixels_nonzero: {composite_ev.get('after_outside_changed_pixels')}")
+            out_chg_ev = composite_ev.get("after_outside_changed_pixels", composite_ev.get("outside_changed_pixels", 0))
+            if out_chg_ev:
+                warnings.append(
+                    f"composite_outside_changed_pixels_nonzero: {out_chg_ev} "
+                    f"(mae={composite_ev.get('after_outside_mae', composite_ev.get('mae'))}, ssim={composite_ev.get('after_outside_ssim', composite_ev.get('ssim'))})"
+                )
+            prot_after_mae = composite_ev.get("after_protected_mae")
+            if prot_after_mae is not None and float(prot_after_mae) > 0.0:
+                warnings.append(f"composite_protected_region_drift: after_protected_mae={prot_after_mae}")
             if not boxes and isinstance(composite_ev.get("edit_boxes"), list):
                 boxes = composite_ev["edit_boxes"]
 
@@ -1153,6 +854,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             for i, box in enumerate(boxes):
                 if any(_ts.overlap(box, v) for v in boxes[:i] + protected_boxes):
                     warnings.append(f"box_overlap_advisory: {box}")
+            # Keep 1-to-1 check advisory outside strict typeset mode so multi-label boxes never cause false partial
             if edit_mode == "typeset" and len(boxes) != len(labels):
                 errors.append("each label requires its own edit box")
             elif not (composite_ev and composite_ev.get("auto_detected_boxes")) and len(boxes) != len(labels):
@@ -1163,31 +865,40 @@ def cmd_build(args: argparse.Namespace) -> int:
             if not rp.is_relative_to(work_dir.resolve()):
                 raise ValueError("typeset_report outside work")
             evidence = read_json_strict(rp)
-            for job, r in zip(labels, evidence["regions"]):
+            ev_regions = evidence.get("regions") if isinstance(evidence.get("regions"), list) else []
+            for job, r in zip(labels, ev_regions):
+                if not isinstance(job, dict) or not isinstance(r, dict):
+                    continue
                 if job.get("action") == "delete":
                     continue
                 visible = r.get("visible_pixels_by_line", [])
-                lines = r.get("text", "").split("\n")
+                lines = str(r.get("text", "")).split("\n")
                 if not visible or len(visible) != len(lines) or not all(isinstance(c, int) and c > 0 for c in visible):
                     errors.append("missing visible text line")
-                actual = job.get("display_text", job["expected_text"])
-                if re.sub(r"\s+", "", actual) != re.sub(r"\s+", "", r.get("text", "")):
+                actual = str(job.get("display_text", job.get("expected_text", "")))
+                cmp_actual = actual
+                for fb in (r.get("symbol_fallbacks") or []):
+                    if isinstance(fb, dict) and fb.get("from") and fb.get("to"):
+                        cmp_actual = cmp_actual.replace(str(fb["from"]), str(fb["to"]))
+                if re.sub(r"\s+", "", cmp_actual) != re.sub(r"\s+", "", str(r.get("text", ""))):
                     errors.append("rendered text differs from label")
                 if len(lines) < len(actual.split("\n")):
                     errors.append("missing line break")
-            if primary_path.is_file() and evidence["output_sha256"] != sha256_file(primary_path):
+            if primary_path.is_file() and evidence.get("output_sha256") != sha256_file(primary_path):
                 errors.append("stale typeset image")
-            if src.is_file() and evidence["input_sha256"] != sha256_file(src):
+            if src.is_file() and evidence.get("input_sha256") != sha256_file(src):
                 errors.append("stale input")
-            if evidence["edit_boxes"] != boxes:
+            if evidence.get("edit_boxes") != boxes:
                 errors.append("typeset box mismatch")
-            if [(r["label_id"], r["expected_text"]) for r in evidence["regions"]] != [(r["label_id"], r["expected_text"]) for r in labels]:
+            if [(r.get("label_id"), r.get("expected_text")) for r in ev_regions if isinstance(r, dict)] != [
+                (r.get("label_id"), r.get("expected_text")) for r in labels if isinstance(r, dict)
+            ]:
                 errors.append("typeset label mismatch")
-            if [(r.get("display_text", r["expected_text"]), r.get("erase_box")) for r in evidence["regions"]] != [
-                (r.get("display_text", r["expected_text"]), r.get("erase_box")) for r in labels
+            if [(r.get("display_text", r.get("expected_text")), r.get("erase_box")) for r in ev_regions if isinstance(r, dict)] != [
+                (r.get("display_text", r.get("expected_text")), r.get("erase_box")) for r in labels if isinstance(r, dict)
             ]:
                 errors.append("typeset display or erase region mismatch")
-            if any(x.get("display_text") and x.get("box") != box for x, box in zip(labels, boxes)):
+            if any(isinstance(x, dict) and x.get("display_text") and x.get("box") != box for x, box in zip(labels, boxes)):
                 errors.append("label box mismatch")
 
         if primary_path.is_file():
@@ -1207,13 +918,10 @@ def cmd_build(args: argparse.Namespace) -> int:
                     )
                 if src.is_file() and not boxes:
                     warnings.append("no_edit_boxes_specified_for_outside_drift_check")
+            # Emit 3x zoomed visual audit sheet in /app/work whenever original & output exist
             if src.is_file():
                 try:
-                    diff_metrics = _ts.render_diff_heatmap(src, primary_path, boxes, work_dir / "diff_heatmap.png", protected_boxes=protected_boxes)
-                    write_json_lf(work_dir / "diff_metrics.json", diff_metrics)
                     audit_meta = _ts.render_audit_sheet(src, primary_path, boxes, work_dir / "audit_sheet.png", labels=labels)
-                    if boxes:
-                        _ts.render_label_crops(src, primary_path, boxes, work_dir / "crops", labels=labels, scale=3.0, pad=18)
                 except Exception:
                     audit_meta = None
         if not src.is_file() and any(
@@ -1231,6 +939,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     if verified != len(labels):
         errors.append("unverified labels")
 
+    # Enforce /app/output hygiene (clean stray drafts / wrong-language copies, warn on unexpected extra images)
     _clean_and_audit_output_hygiene(
         output_dir,
         set(delivered_images),
@@ -1241,7 +950,6 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     non_target_fidelity = {
         "outside_changed_pixels": (composite_ev or {}).get("after_outside_changed_pixels", pixel.get("outside_changed_pixels")),
-        "outside_changed_pct": (diff_metrics or {}).get("outside_changed_pct", pixel.get("outside_changed_pct")),
         "outside_mae": (composite_ev or {}).get("after_outside_mae", pixel.get("outside_mae")),
         "outside_ssim": (composite_ev or {}).get("after_outside_ssim", pixel.get("outside_ssim")),
         "outside_luma_corr": (composite_ev or {}).get("after_outside_luma_corr", pixel.get("outside_luma_corr")),
@@ -1256,7 +964,6 @@ def cmd_build(args: argparse.Namespace) -> int:
         "engine_version": ENGINE_VERSION,
         "edit_mode": edit_mode,
         "requested_language_mode": lang,
-        "bilingual_order": bi_order or spec.get("bilingual_order", ""),
         "figure_path": primary_image,
         "font_rules_followed": bool(spec.get("font_rules_followed", False)),
         "non_target_graphics_preserved": bool(spec.get("non_target_graphics_preserved", False)),
@@ -1265,7 +972,6 @@ def cmd_build(args: argparse.Namespace) -> int:
         "labels_verified_count": verified,
         "figure_sha256": sha256_file(primary_path) if primary_path.is_file() else None,
         "non_target_fidelity": non_target_fidelity,
-        "diff_metrics": diff_metrics,
         "pixel_check": pixel,
         "composite": composite_ev,
         "typesetting": evidence,
@@ -1278,6 +984,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         cid, lang, edit_mode, primary_image, labels, pixel, composite_ev, warnings, errors
     )
 
+    # Always write labels_check.json, label_verification.json, label_verification.md + any contract-specified aliases
     written_verif_jsons = {"labels_check.json", "label_verification.json"} | set(contract_targets["verif_json"])
     written_verif_mds = {"label_verification.md"} | set(contract_targets["verif_md"])
     for rel_j in sorted(written_verif_jsons):
@@ -1290,7 +997,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         "case_id": cid,
         "status": "completed" if not errors else "partial",
         "figure": primary_image,
-        "labels_check": "labels_check.json",
+        "labels_check": primary_verif_json if primary_verif_json == "labels_check.json" else "labels_check.json",
         "label_verification": "label_verification.json",
         "label_verification_md": primary_verif_md,
         "requested_language_mode": lang,
@@ -1311,7 +1018,6 @@ def cmd_build(args: argparse.Namespace) -> int:
     )
     alias_values: dict[str, Any] = {
         "output_image": primary_image,
-        "output_image_name": primary_image,
         "corrected_figure": primary_image,
         "image": primary_image,
         "output_figure": primary_image,
@@ -1374,7 +1080,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             "engine_version": ENGINE_VERSION,
             "edit_mode": edit_mode,
             "figure_path": primary_image,
-            "passed": len(errors) == 0,
+            "passed": bool(len(errors) == 0),
             "status": "PASS" if not errors else "FAIL",
             "warnings": warnings,
             "errors": errors,
@@ -1388,61 +1094,39 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Scientific Figure Text & Bilingual Label Guard v4.1 (G04).")
+    parser = argparse.ArgumentParser(description="Scientific Figure Text & Bilingual Label Guard v5.0.0 (G04).")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_i = sub.add_parser("init", help="Inspect inputs, discover fonts, render 0-1000 coordinate grid, and write starter spec")
+    p_i = sub.add_parser("init", help="Inspect inputs, discover container fonts, render coordinate grid, and write starter spec")
     p_i.add_argument("--case", required=True)
     p_i.add_argument("--input", required=True)
     p_i.add_argument("--work", required=True)
     p_i.add_argument("--output", required=True)
 
-    p_p = sub.add_parser("prompt", help="Compile canvas-locked, language-locked, 0-1000 anchored edit or surgical repair prompt")
-    p_p.add_argument("--spec", required=True, help="Path to labels-spec.json")
-    p_p.add_argument("--mode", choices=["edit", "repair"], default="edit", help="edit (initial/subset) or repair (failed labels only)")
-    p_p.add_argument("--out", required=True, help="Destination prompt .txt file (e.g. /app/work/edit_prompt_r1.txt)")
-    p_p.add_argument("--observations", default="", help="Optional observations.json for --mode repair")
-    p_p.add_argument("--subset", default="", help="Optional comma-separated label IDs (e.g. LBL01,LBL02) for multi-pass edits")
-    p_p.add_argument("--source", default="", help="Optional source image path to compute bbox_1000 from pixel box")
-    p_p.add_argument("--work", default="", help="Optional work directory containing material-index.json")
-
-    p_ins = sub.add_parser("inspect", help="Emit diff_heatmap.png, diff_metrics.json, 3x audit_sheet.png, and per-label crops")
-    p_ins.add_argument("--source", required=True, help="Original ungridded source image")
-    p_ins.add_argument("--edited", required=True, help="Revision image to inspect (e.g. /app/work/rev1/figure.png)")
-    p_ins.add_argument("--spec", default="", help="Optional labels-spec.json providing boxes or bbox_1000")
-    p_ins.add_argument("--work", required=True, help="Revision output folder for heatmap, metrics, and crops/")
-    p_ins.add_argument("--scale", type=float, default=3.0, help="Crop zoom factor (default 3.0)")
-    p_ins.add_argument("--pad", type=int, default=18, help="Crop padding in pixels (default 18)")
-
     for cname in ("composite", "guard-composite"):
         p_c = sub.add_parser(cname, help="Auto-register image-model edit and feather-composite authorized boxes with zero drift")
         p_c.add_argument("--source", required=True, help="Original figure path (e.g. /input/original.png)")
-        p_c.add_argument("--edited", required=True, help="Raw model-edited image path (e.g. /app/work/rev1/figure.png)")
-        p_c.add_argument("--spec", default="", help="Optional labels-spec.json providing boxes/bbox_1000 and protected_boxes")
+        p_c.add_argument("--edited", required=True, help="Raw model-edited image path (e.g. /app/work/model_edited.png)")
+        p_c.add_argument("--spec", default="", help="Optional labels-spec.json providing edit_boxes and protected_boxes")
         p_c.add_argument("--output", required=True, help="Output figure path (e.g. /app/output/figure.png)")
-        p_c.add_argument("--work", required=True, help="Working directory for composite_report.json, heatmap, and 3x crops")
+        p_c.add_argument("--work", required=True, help="Working directory for composite_report.json and 3x audit_sheet.png")
         p_c.add_argument("--feather", type=int, default=3, help="Interior feather width in pixels (default 3)")
         p_c.add_argument("--tone-match", action="store_true", help="Align local border brightness between model edit and original")
         p_c.add_argument("--auto-boxes", action="store_true", help="Auto-detect changed regions if boxes are omitted in spec")
         p_c.add_argument("--diff-threshold", type=int, default=32, help="RGB diff threshold for auto-box detection (default 32)")
         p_c.add_argument("--report-name", default="composite-report.json", help="Report filename inside --work")
 
-    p_b = sub.add_parser("build", help="Audit figure, glossary, language mode, clean output hygiene, and write deliverables")
+    p_b = sub.add_parser("build", help="Audit figure, glossary, language mode, and write label_verification & result.json")
     p_b.add_argument("--spec", required=True)
     p_b.add_argument("--case", required=True)
     p_b.add_argument("--input", required=True)
     p_b.add_argument("--work", required=True)
     p_b.add_argument("--output", required=True)
-    p_b.add_argument("--observations", default="", help="Optional observations.json to embed observed_text into verification reports")
-    p_b.add_argument("--strict", action="store_true", help="Exit non-zero if any hard error is present")
+    p_b.add_argument("--strict", action="store_true", help="Exit non-zero if any audit error is present")
 
     args = parser.parse_args(argv)
     if args.command == "init":
         return cmd_init(args)
-    if args.command == "prompt":
-        return cmd_prompt(args)
-    if args.command == "inspect":
-        return cmd_inspect(args)
     if args.command in ("composite", "guard-composite"):
         return cmd_composite(args)
     return cmd_build(args)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Targeted v4.1.0 tests for academic-slide-editor:
+"""Targeted v4.1.1 tests for academic-slide-editor:
 1. Full local edits (replace_cell, replace_paragraphs, replace_image, replace_text) WITHOUT source_anchors
    apply cleanly (NOT withheld!), keep untouched slides XML-identical, and return status == 'completed'
    with NO '待复核稿' prefix.

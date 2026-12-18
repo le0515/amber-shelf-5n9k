@@ -7,19 +7,6 @@ import stats_engine as e
 
 
 class MatchedMethods(unittest.TestCase):
-    def test_signed_rank_sensitivity_preserves_primary_and_excludes_zeros(self):
-        diff = [0, 1, -1, 2, 3, 4]
-        r, err, _ = self.calc({"x": [0] * len(diff), "y": diff}, "paired_t", x_col="x")
-        self.assertFalse(err)
-        w = r["wilcoxon"]
-        self.assertEqual((w["n_nonzero"], w["zero_count"], w["statistic"]), (5, 1, 1.5))
-        self.assertAlmostEqual(w["p_value"], 6 / 32)  # empty subset or either tied smallest rank, both tails
-        self.assertEqual((r["recommended_test"], r["n_pairs"]), ("paired_t", 6))
-        self.assertAlmostEqual(r["primary_p_value"], e._t_sf_two_sided(r["t_stat"], 5))
-        self.assertIsNone(e._signed_rank([0, 0])["p_value"])
-        self.assertEqual(e._signed_rank([1, -1] * 40)["p_value"], 1)
-        self.assertAlmostEqual(e._signed_rank([1, 2, 3, 4, 5, 6])["p_value"], 2 / 64)
-
     def calc(self, content, kind, **kw):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)

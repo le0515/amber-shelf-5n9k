@@ -1,14 +1,14 @@
-# 提交说明 — 科研数据可视化与出版级图注引擎（Research Data Visualizer v4.1.1）
+# 提交说明 — 科研数据可视化与出版级图注引擎（Research Data Visualizer v5.0.0）
 
 ## 1. 任务目标
 
-直接基于本地 `/input/` CSV/TSV/JSON 与只读 SQLite 数据表，生成可回溯至真实源行、配色色盲与灰度双通道无障碍、坐标与图例零重叠、且带完整图注与复现脚本的出版级科研图包（`.svg` + `.pdf` + 300-DPI `.png` + `figure_composite.png`）。
+直接基于本地 `/input/` CSV/TSV/JSON 与只读 SQLite 数据表，生成可回溯至真实源行、配色色盲与灰度双通道无障碍、字形实测防裁切与零碰撞、误差线端点与相关配对 `n` 全量可核验的出版级科研图包（`.svg` + `.pdf` + 300-DPI `.png` + `figure_composite.png`）。
 
-## 2. 轻量高分内核与四项精准升级（v4.1.0）
+## 2. 轻量高分内核与 v5.0.0 核心升级
 
-延续实测表现优异的轻量内核（`scripts/viz_engine.py` + `scripts/core_guardrails.py`），完整保留 18 列 WCAG 反色相关热图、双因子分组柱形/箱线/小提琴图、CI95 误差带、OLS 拟合与 Kruskal-Wallis/Holm 显著性括号、`figure_data_summary.csv`、四联灰度/CVD 审计、多图拼版与 SQLite 数值型 `group_order` 等价匹配，并精准新增：
+延续轻量稳定内核（`scripts/viz_engine.py` + `scripts/core_guardrails.py`），完整保留 18 列 WCAG 反色热图、双因子分组柱/箱/小提琴图、实测零与空组合分离、OLS 与 Kruskal-Wallis/Holm 显著性括号、四联灰度/CVD 审计、多图拼版与 SQLite 数值型 `group_order` 等价匹配，并精准融合三项深度升级：
 
-1. **实测零与空组合追踪**：真实测得的 `0` 保持计入有效 `n`，空缺/无有效值分组组合写入 `figure_data_summary.csv`（`detail_kind=empty_cell`）；≤ 36 组合逐槽标注 `NA`，> 36 组合省略拥挤槽标并在图注引导查阅明细表。
-2. **防重叠与出版排版**：导出锁定 `bbox_inches="tight"` 防裁切，长标题自动换行，多组图例顶置避让，分类标签 8 档自动换行/旋转，图注精确报告有效 `n` 与单位。
-3. **输出契约强韧性与非自毁告警**：在 `validation.json` 显式写入 `"passed"`，软 `WARN` 绝不误将已成功出图的 `result.json["status"]` 降级为 `partial`；原生支持 `file_map`、`contract_fields` / `result_extra` 与 `figures/` 镜像。
-4. **紧凑清晰的 `SKILL.md`**：精简命令流、最小可执行 JSON 规格与 `output_contract` 自检清单。
+1. **字形实测排版与出图后边界/碰撞审计**：通过 Matplotlib 渲染器 / Pillow 字体度量（及 CJK 感知启发式回退）实测主副标题、坐标轴标签、刻度与图例边界，自动换行并动态扩展画布与边距；出图后审计导出 PNG 边缘非背景墨迹像素、SVG 合法性与文本碰撞，输出 `layout_audit` 至 `data-provenance-audit.json`、`result.json` 与 `validation.json`（0 越界墨迹、0 碰撞）。
+2. **显式 SD / SE / Student-t CI95 误差线与 `n=1`/零离散安全**：在 `bar_with_error`、`point_summary` 与 `line` 中统一支持 `sd`/`se`/`ci95`（精确 Student-t 临界值）/`iqr`/`none`（兼容 `error_bar_definition` 与 `error_bar` 别名）；单观测 `n=1` 安全绘值且不画伪误差线并记明确说明，零离散组无 NaN 优雅标记，全量端点（`mean`/`err_low`/`err_high`/`n`/`error_mode`/`note`）写入 `error_bar_ledger` 与 `figure_data_summary.csv`。
+3. **多变量相关热图配对有效 `n` 台账**：相关热图精确记录每对变量有效 `n`，清晰区分缺测样本不足（`n<3`, `reason="insufficient_n"`）与常量方差列（`r=null`, `reason="constant_variable"`），在图面单元格、图注及 `pairwise_n_ledger` 中并列透明披露。
+4. **契约强韧性与非自毁软告警**：`validation.json` 显式记录 `"passed"`，软 `WARN` 不降级有效交付的 `status`，支持 `file_map`、`contract_fields`/`result_extra`、`figures/` 镜像与 `accessibility_audit.json` 别名。

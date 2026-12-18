@@ -8,11 +8,10 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
-from collections import Counter
-from importlib.util import find_spec
 import ast
 import csv
 import difflib
+import hashlib
 import io
 import html
 import json
@@ -53,6 +52,159 @@ PALETTE = ["#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#3
 SAFE_FMT_RE = re.compile(r"^[0-9]*\.?[0-9]*[fegG%d]$")
 
 
+def _format_num_safe(val: Any, fmt_spec: str = "", is_pvalue: bool = False) -> str:
+    """Format numeric values safely: never display a small non-zero value (e.g. 0.0004) as 0.00."""
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return str(val)
+    if not isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, float) and not math.isfinite(val):
+        return ""
+    if val == 0:
+        if is_pvalue:
+            return "<1e-15"
+        if fmt_spec and SAFE_FMT_RE.match(fmt_spec):
+            s0 = format(0.0, fmt_spec)
+            return s0[1:] if s0.startswith("-") else s0
+        return "0"
+    if fmt_spec and SAFE_FMT_RE.match(fmt_spec):
+        try:
+            shown = format(val, fmt_spec)
+            if re.fullmatch(r"[-+]?0+(?:\.0*)?(?:[eE][+-]?0+)?%?", shown):
+                if fmt_spec.endswith("%"):
+                    return f"{val * 100.0:.4g}%"
+                return f"{val:.6g}"
+            return shown
+        except Exception:
+            return f"{val:.6g}"
+    if isinstance(val, int):
+        return str(val)
+    return f"{val:.6g}"
+
+
+def _disambiguate_group_labels(raw_keys: list[str], max_len: int = 18) -> dict[str, dict[str, Any]]:
+    """Disambiguate duplicate/colliding sanitized metric slugs and truncated/whitespace-collapsed display labels."""
+    base_slugs = {k: (re.sub(r"[^\w]+", "_", k).strip("_") or "group") for k in raw_keys}
+    slug_counts: dict[str, int] = {}
+    for sl in base_slugs.values():
+        slug_counts[sl] = slug_counts.get(sl, 0) + 1
+
+    norm_disp: dict[str, str] = {}
+    for k in raw_keys:
+        collapsed = " ".join(str(k).split()) or "All"
+        norm_disp[k] = collapsed[:max_len] if len(collapsed) > max_len else collapsed
+    disp_counts: dict[str, int] = {}
+    for dl in norm_disp.values():
+        disp_counts[dl] = disp_counts.get(dl, 0) + 1
+
+    slug_seq: dict[str, int] = {}
+    disp_seq: dict[str, int] = {}
+    out: dict[str, dict[str, Any]] = {}
+    for idx, k in enumerate(raw_keys, 1):
+        bs = base_slugs[k]
+        s_col = slug_counts[bs] > 1
+        if s_col:
+            slug_seq[bs] = slug_seq.get(bs, 0) + 1
+            slug = f"{bs}_g{slug_seq[bs]:02d}"
+        else:
+            slug = bs
+
+        bd = norm_disp[k]
+        d_col = disp_counts[bd] > 1
+        if d_col:
+            disp_seq[bd] = disp_seq.get(bd, 0) + 1
+            collapsed = " ".join(str(k).split()) or "All"
+            if len(collapsed) > max_len:
+                tail_len = max(4, max_len - 10)
+                disp = f"[G{idx:02d}] ..{collapsed[-tail_len:]}"
+            else:
+                disp = f"[G{idx:02d}] {collapsed}"
+        else:
+            disp = bd
+        out[k] = {
+            "raw": k,
+            "metric_slug": slug,
+            "display_label": disp,
+            "slug_disambiguated": s_col,
+            "display_disambiguated": d_col,
+            "disambiguated": bool(s_col or d_col),
+        }
+    return out
+
+
+def _canonical_group_identity(group_dict: dict[str, Any]) -> tuple[dict[str, str], str]:
+    """Build an order-independent canonical group dict and key string."""
+    clean = {
+        str(k).strip(): str(v).strip()
+        for k, v in sorted(group_dict.items(), key=lambda kv: str(kv[0]).strip())
+    }
+    canon = "|".join(f"{k}={v}" for k, v in clean.items())
+    return clean, canon
+
+
+def _parse_group_expr(expr: str) -> str:
+    """Parse inline group expression 'site=North,arm=Ctrl' (order-independent) or bare 'Ctrl'."""
+    parts = [p.strip() for p in expr.split(",") if p.strip()]
+    if parts and all("=" in p for p in parts):
+        gd = {}
+        for p in parts:
+            k, v = p.split("=", 1)
+            gd[k.strip()] = v.strip()
+        _, canon = _canonical_group_identity(gd)
+        return canon
+    return expr.strip()
+
+
+def _register_metric(
+    metrics_reg: dict[str, Any],
+    metric_provenance: dict[str, dict[str, Any]],
+    full_group_index: dict[tuple[str, str, str, str], str],
+    *,
+    key: str,
+    value: Any,
+    analysis_id: str,
+    source_table: str,
+    source_sha: str,
+    filter_stage: str,
+    stage_rows_eligible: int,
+    field: str,
+    metric: str,
+    n: int,
+    eligible_rows: int,
+    missing_in_field: int = 0,
+    unit: str = "",
+    group_identity: dict[str, str] | None = None,
+    group_canonical_key: str = "",
+) -> None:
+    metrics_reg[key] = value
+    metric_provenance[key] = {
+        "metric_key": key,
+        "analysis_id": analysis_id,
+        "source_table": source_table,
+        "source_sha256": source_sha,
+        "filter_stage": filter_stage,
+        "stage_rows_eligible": stage_rows_eligible,
+        "group_identity": group_identity or {},
+        "group_canonical_key": group_canonical_key,
+        "field": field,
+        "metric": metric,
+        "value": value,
+        "n": n,
+        "eligible_rows": eligible_rows,
+        "missing_in_field": missing_in_field,
+        "unit": unit,
+    }
+    if group_canonical_key:
+        full_group_index[(analysis_id, group_canonical_key, field, metric)] = key
+        full_group_index.setdefault((analysis_id, group_canonical_key, "", metric), key)
+        if group_identity and len(group_identity) == 1:
+            bare_val = next(iter(group_identity.values()))
+            full_group_index.setdefault((analysis_id, bare_val, field, metric), key)
+            full_group_index.setdefault((analysis_id, bare_val, "", metric), key)
+
+
 class _SecurityGuardError(ValueError):
     """Hard security policy violation (mutating SQL or path traversal); never soft-skipped."""
 
@@ -89,14 +241,13 @@ def _fmt_num(val: Any, spec: str = ".4g", na: str = "NA") -> str:
         if not math.isfinite(val):
             return na
         try:
-            return format(val, spec)
+            if val == 0:
+                s = format(val, spec)
+                return "<1e-15" if s == "0" else (s[1:] if s.startswith("-") else s)
+            return _format_num_safe(val, spec)
         except Exception:
             return str(val)
     return str(val)
-
-
-def _fmt_p(val, spec=".4g", na="NA"):
-    return "<1e-15" if val == 0 else _fmt_num(val, spec, na)
 
 
 def _normalize_analysis_type(raw_kind: str) -> str:
@@ -365,21 +516,20 @@ def _profile_records(hdr: list[str], recs: list[dict[str, Any]]) -> dict[str, An
         nums = [x for x in (_to_float(v) for v in vals) if x is not None]
         non_miss = len(vals) - n_miss
         is_num = non_miss > 0 and len(nums) >= max(1, int(0.85 * non_miss))
-        counts = Counter(str(v).strip() for v in vals if not _is_missing(v))
+        uniq = list(dict.fromkeys(str(v).strip() for v in vals if not _is_missing(v)))
         c: dict[str, Any] = {
             "name": h,
             "dtype": "numeric" if is_num else "categorical",
             "missing": n_miss,
             "non_missing": non_miss,
-            "unique_count": len(counts),
+            "unique_count": len(uniq),
         }
         if is_num:
             c["stats"] = _describe_nums(nums)
             if len(nums) < non_miss:
                 c["type_anomaly_count"] = non_miss - len(nums)
         else:
-            c["top_values"] = list(counts)[:8]
-            c["min_group_n"] = min(counts.values(), default=0)
+            c["top_values"] = uniq[:8]
         cols.append(c)
     return {
         "n_rows": len(recs),
@@ -586,9 +736,13 @@ def cmd_init(args: argparse.Namespace) -> int:
             parse_failures.append({"file": rel, "error": str(exc)})
 
     parity = _compute_csv_sqlite_parity(tables, sqlite_dbs)
-    # Inventory only. Import scientific libraries when an analysis actually needs them.
-    env_info = {"sqlite3": True, **{m: find_spec(m) is not None
-                                    for m in ("numpy", "scipy", "pandas", "matplotlib")}}
+    env_info = {
+        "sqlite3": True,
+        "numpy": try_import_optional("numpy") is not None,
+        "scipy": try_import_optional("scipy.stats") is not None,
+        "pandas": try_import_optional("pandas") is not None,
+        "matplotlib": try_import_optional("matplotlib") is not None,
+    }
     contract = extract_contract_schema(case_obj)
     status_enum = parse_status_enum(contract)
 
@@ -615,7 +769,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     brief = [
         f"# Data Analysis Case Brief — `{inv['case_id']}`",
         f"- **Tabular files**: {len(tables)} | **SQLite DBs**: {len(sqlite_dbs)} | **Docs/Dicts**: {len(docs)} | **Parity Checks**: {len(parity)}",
-        f"- **Detected packages**: `{env_info}`",
+        f"- **Runtime stack**: `{env_info}`",
         f"- **Allowed `status` enum**: `{status_enum or ['answered', 'partial', 'insufficient_evidence', 'input_error']}`",
     ]
     for t in tables:
@@ -662,6 +816,30 @@ def cmd_init(args: argparse.Namespace) -> int:
         if tables
         else (sqlite_dbs[0]["tables"][0] if (sqlite_dbs and sqlite_dbs[0]["tables"]) else None)
     )
+    if t0:
+        num_cs = [c["name"] for c in t0["columns"] if c["dtype"] == "numeric"]
+        cat_cs = [
+            c["name"]
+            for c in t0["columns"]
+            if c["dtype"] != "numeric" and 2 <= c.get("unique_count", 0) <= 10
+        ]
+        brief.append("\n## Recommended 5-Stage Blueprint")
+        brief.append(
+            f"- Stage 1-2 (Ingest & Clean): verify CSV-vs-SQLite parity, flag IQR outliers on numeric fields (`{num_cs[:4]}`), preserve raw rows unless explicit cleaning rule applies."
+        )
+        if cat_cs and num_cs:
+            brief.append(
+                f"- Stage 3 (Stats): run `describe`, `group_compare` (`{num_cs[0]}` ~ `{cat_cs[0]}` with parametric+nonparametric + Holm post-hoc + outlier sensitivity), `corr_matrix` (`{num_cs[:8]}`), and `ols_regression` if predicting a target."
+            )
+        elif len(num_cs) >= 2:
+            brief.append(
+                f"- Stage 3 (Stats): run `describe`, `corr_matrix` (`{num_cs[:8]}`), and `ols_regression` (`{num_cs[-1]}` ~ `{num_cs[:-1][:8]}` with SE/CI/VIF/5-fold CV)."
+            )
+        brief.append(
+            "- Stage 4-5 (Charts & Backfill): inspect `/app/work/pipeline_charts_overview.png` and fill `/app/work/report-template.starter.md` using `{{metric_key}}` placeholders."
+        )
+    write_text_lf(work_dir / "case-brief.md", "\n".join(brief))
+
     src_cfg: dict[str, Any] = (
         {"type": "file", "file": tables[0]["file"]}
         if tables
@@ -713,10 +891,31 @@ def cmd_init(args: argparse.Namespace) -> int:
     starter_analyses: list[dict[str, Any]] = []
     tpl_metric_lines: list[str] = []
 
-    def _pick_valid_cat_col(table):
-        # Reuse profile counts for CSV and SQLite alike. Avoid singleton strata.
-        return next((c["name"] for c in table["columns"] if c["dtype"] == "categorical"
-                     and 2 <= c["unique_count"] <= 10 and c["min_group_n"] >= 2), None)
+    def _pick_valid_cat_col(tbl_prof: dict[str, Any], tbl_file: str | None) -> str | None:
+        cand_cats = [
+            c["name"]
+            for c in tbl_prof["columns"]
+            if c["dtype"] != "numeric" and 2 <= c.get("unique_count", 0) <= 10
+        ]
+        if not cand_cats:
+            return None
+        if tbl_file:
+            fp = input_dir / tbl_file
+            if fp.is_file():
+                try:
+                    _, raw_r, _ = _load_table_file(fp)
+                    for cc in cand_cats:
+                        cnts: dict[str, int] = {}
+                        for r in raw_r:
+                            gv = r.get(cc)
+                            if not _is_missing(gv):
+                                s = str(gv).strip()
+                                cnts[s] = cnts.get(s, 0) + 1
+                        if len(cnts) >= 2 and all(v >= 2 for v in cnts.values()):
+                            return cc
+                except Exception:
+                    pass
+        return cand_cats[0]
 
     def _is_id_like_col(c_prof: dict[str, Any], n_rows: int) -> bool:
         nm = str(c_prof.get("name") or "").strip().lower()
@@ -732,29 +931,49 @@ def cmd_init(args: argparse.Namespace) -> int:
             "unnamed: 0",
         }:
             return True
-        if nm.endswith("_id") and n_rows >= 5 and int(c_prof.get("unique_count") or 0) >= n_rows:
+        if nm.endswith("_id") and n_rows >= 5 and int(c_prof.get("n_unique") or 0) >= n_rows:
             return True
         return False
 
-    def _measures(table):
-        return [c for c in table["columns"] if c["dtype"] == "numeric"
-                and c["stats"].get("n", 0) >= 3 and not _is_id_like_col(c, table["n_rows"])]
-
-    def _with_target(columns):
-        # Keep the cap without orphaning a report metric on wide tables.
-        first = columns[:16]
-        if target_col in columns and target_col not in first:
-            first[-1] = target_col
-        return first
-
     if t0:
-        measures = _measures(t0)
-        num_cols_t0 = [c["name"] for c in measures]
-        nonconst_num_t0 = [c["name"] for c in measures if c["stats"].get("sd")]
-        target_col = (nonconst_num_t0 or num_cols_t0 or [None])[-1]
-        # Prefer the outcome, then the last column with a moderate outlier count.
-        flagged = [c["name"] for c in measures if 0 < c["stats"]["iqr_outliers"] <= 0.25 * t0["n_rows"]]
-        iqr_cols = [target_col] if target_col in flagged or (target_col and not flagged) else flagged[-1:]
+        n_t0_rows = int(t0.get("n_rows") or 0)
+        num_cols_all = [
+            c["name"]
+            for c in t0["columns"]
+            if c["dtype"] == "numeric" and (c.get("stats") or {}).get("n", 0) >= 3
+        ]
+        nonconst_all = [
+            c["name"]
+            for c in t0["columns"]
+            if c["dtype"] == "numeric" and ((c.get("stats") or {}).get("sd") or 0.0) > 0.0
+        ]
+        id_like_t0 = {c["name"] for c in t0["columns"] if _is_id_like_col(c, n_t0_rows)}
+        num_cols_t0 = [c for c in num_cols_all if c not in id_like_t0] or num_cols_all
+        nonconst_num_t0 = [c for c in nonconst_all if c not in id_like_t0] or nonconst_all
+        target_col = (
+            nonconst_num_t0[-1] if nonconst_num_t0 else (num_cols_t0[-1] if num_cols_t0 else None)
+        )
+        # Pick 1-2 numeric columns for non-destructive IQR outlier flagging (prefer target or moderate outlier col)
+        iqr_cols: list[str] = []
+        if target_col:
+            n_t0 = max(1, t0.get("n_rows", 1))
+            for c in t0["columns"]:
+                if (
+                    c["name"] == target_col
+                    and ((c.get("stats") or {}).get("iqr_outliers", 0) > 0)
+                    and (c["stats"]["iqr_outliers"] / n_t0 <= 0.25)
+                ):
+                    iqr_cols.append(target_col)
+                    break
+            if not iqr_cols:
+                for c in reversed(t0["columns"]):
+                    if c["name"] in nonconst_num_t0:
+                        oc = (c.get("stats") or {}).get("iqr_outliers", 0)
+                        if 0 < oc <= 0.25 * n_t0:
+                            iqr_cols.append(c["name"])
+                            break
+            if not iqr_cols:
+                iqr_cols.append(target_col)
         starter_clean.append(
             {
                 "op": "flag_outliers_iqr",
@@ -765,9 +984,9 @@ def cmd_init(args: argparse.Namespace) -> int:
             }
         )
 
-        # Step 1/4: Describe up to 16 measures, always including the selected outcome.
+        # Step 1/4 analysis: Describe all numeric columns
         if num_cols_t0:
-            starter_analyses.append({"id": "A1", "type": "describe", "columns": _with_target(num_cols_t0)})
+            starter_analyses.append({"id": "A1", "type": "describe", "columns": num_cols_t0[:16]})
             if target_col:
                 tpl_metric_lines.append(
                     f"- Primary outcome `{target_col}` (`A1`): n=`{{{{A1.{target_col}.n}}}}`, "
@@ -776,8 +995,8 @@ def cmd_init(args: argparse.Namespace) -> int:
                 )
 
         # Step 2/4 analysis: Group compare (if valid categorical strata) or primary correlation
-        cat_col_t0 = _pick_valid_cat_col(t0)
-        if cat_col_t0 and nonconst_num_t0:
+        cat_col_t0 = _pick_valid_cat_col(t0, tables[0]["file"] if tables else None)
+        if cat_col_t0 and target_col:
             starter_analyses.append(
                 {
                     "id": "A2",
@@ -807,7 +1026,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
         # Step 3/4 analysis: Full numeric correlation matrix (up to 16 cols)
         if len(nonconst_num_t0) >= 2:
-            starter_analyses.append({"id": "A3", "type": "corr_matrix", "columns": _with_target(nonconst_num_t0)})
+            starter_analyses.append({"id": "A3", "type": "corr_matrix", "columns": nonconst_num_t0[:16]})
             tpl_metric_lines.append(
                 "- Correlation matrix (`A3`): max `|r|={{A3.max_abs_r:.4f}}`, collinear pairs=`{{A3.n_collinear_pairs}}`."
             )
@@ -831,8 +1050,16 @@ def cmd_init(args: argparse.Namespace) -> int:
 
         # Optional multi-dataset secondary analyses (when /input/ contains multiple CSVs like Concrete/Iris/Wine)
         for sec_t in tables[1:3]:
-            sec_nums = [c["name"] for c in _measures(sec_t) if c["stats"].get("sd")]
-            sec_cat = _pick_valid_cat_col(sec_t)
+            sec_id_like = {
+                c["name"] for c in sec_t["columns"] if _is_id_like_col(c, int(sec_t.get("n_rows") or 0))
+            }
+            sec_nums_all = [
+                c["name"]
+                for c in sec_t["columns"]
+                if c["dtype"] == "numeric" and ((c.get("stats") or {}).get("sd") or 0.0) > 0.0
+            ]
+            sec_nums = [c for c in sec_nums_all if c not in sec_id_like] or sec_nums_all
+            sec_cat = _pick_valid_cat_col(sec_t, sec_t["file"])
             if sec_cat and sec_nums:
                 aid_s = f"A{len(starter_analyses) + 1}"
                 starter_analyses.append(
@@ -864,16 +1091,6 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "note": "Non-destructive IQR outlier flagging for sensitivity analysis",
             }
         )
-
-    if t0:
-        brief.extend([
-            "\n## Recommended 5-Stage Blueprint",
-            f"- 1–2. Check the source, join keys and missing codes. Flag IQR outliers in {iqr_cols} without dropping rows.",
-            f"- 3. Confirm the proposed outcome `{target_col}` and edit the plan and report together.",
-            *[f"  - {a['id']} {a['type']} ({a.get('source_file', src_cfg['file'])})" for a in starter_analyses],
-            "- 4–5. Inspect charts and resolve every metric placeholder against metrics-registry.json.",
-        ])
-    write_text_lf(work_dir / "case-brief.md", "\n".join(brief))
 
     tpl_starter = [
         f"# Executive Findings — {inv['case_id']}",
@@ -947,6 +1164,10 @@ def cmd_init(args: argparse.Namespace) -> int:
         f"Next: inspect {work_dir / 'case-brief.md'} & data-dictionary.starter.csv, draft pipeline-spec.json & report-template.md, then run `run`."
     )
     return 0
+
+
+def _norm_cdf(z: float) -> float:
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
 
 def _ranks(vals: list[float]) -> list[float]:
@@ -1316,6 +1537,8 @@ def _welch_t_and_mwu(a, b, method="auto"):
     pu = _exact_rank_tail(ranks, na)
     exact = pu is not None
     if not exact:
+        from collections import Counter
+
         n = na + nb
         ties = sum(c**3 - c for c in Counter(ranks).values())
         var = na * nb / 12 * (n + 1 - ties / (n * (n - 1)))
@@ -1410,6 +1633,8 @@ def _anova_and_kw(
         sum_r2_n += (sr * sr) / m
         pos += m
     h_stat = (12.0 / (n_tot * (n_tot + 1))) * sum_r2_n - 3.0 * (n_tot + 1)
+    from collections import Counter
+
     tie_c = 1 - sum(v**3 - v for v in Counter(all_v).values()) / (n_tot**3 - n_tot)
     h_stat = max(0, h_stat / tie_c)
     eps2 = max(0, (h_stat - k_g + 1) / (n_tot - k_g))
@@ -1750,7 +1975,12 @@ def _configure_mpl_fonts(mpl_mod: Any, plt_mod: Any) -> None:
 
 
 def _try_mpl_group_and_box(
-    title: str, y_label: str, raw_groups: dict[str, list[float]], out_dir: pathlib.Path, stem: str
+    title: str,
+    y_label: str,
+    raw_groups: dict[str, list[float]],
+    out_dir: pathlib.Path,
+    stem: str,
+    label_map: dict[str, str] | None = None,
 ) -> list[str]:
     mpl = try_import_optional("matplotlib")
     if mpl is None:
@@ -1761,6 +1991,11 @@ def _try_mpl_group_and_box(
 
         _configure_mpl_fonts(mpl, plt)
         keys = sorted(raw_groups.keys())
+        disp_info = _disambiguate_group_labels(keys, max_len=14)
+        tick_labels = [
+            f"{(label_map.get(k, disp_info[k]['display_label']) if label_map else disp_info[k]['display_label'])}\n(n={len(raw_groups[k])})"
+            for k in keys
+        ]
         data = [raw_groups[k] for k in keys]
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.8, 3.6))
         means = [sum(v) / len(v) for v in data]
@@ -1769,7 +2004,7 @@ def _try_mpl_group_and_box(
         cols = [PALETTE[i % len(PALETTE)] for i in xs]
         ax1.bar(xs, means, yerr=sds, capsize=4, color=cols, edgecolor="#111", linewidth=0.7, alpha=0.88)
         ax1.set_xticks(xs)
-        ax1.set_xticklabels([f"{k[:14]}\n(n={len(raw_groups[k])})" for k in keys], fontsize=8)
+        ax1.set_xticklabels(tick_labels, fontsize=8)
         ax1.set_ylabel(y_label, fontsize=9)
         ax1.set_title("Mean +/- SD", fontsize=10, fontweight="bold")
         ax1.spines["top"].set_visible(False)
@@ -1795,7 +2030,7 @@ def _try_mpl_group_and_box(
                     zorder=4,
                 )
         ax2.set_xticks(xs)
-        ax2.set_xticklabels([f"{k[:14]}\n(n={len(raw_groups[k])})" for k in keys], fontsize=8)
+        ax2.set_xticklabels(tick_labels, fontsize=8)
         ax2.set_title("Distribution (Boxplot)", fontsize=10, fontweight="bold")
         ax2.spines["top"].set_visible(False)
         ax2.spines["right"].set_visible(False)
@@ -1933,7 +2168,7 @@ def _try_mpl_heatmap(
                         ax.text(
                             j,
                             i,
-                            f"{v:.2f}",
+                            _format_num_safe(v, ".2f"),
                             ha="center",
                             va="center",
                             fontsize=f_sz,
@@ -1996,12 +2231,17 @@ def _render_charts_overview(png_paths: list[pathlib.Path], dest: pathlib.Path) -
 
 
 def _render_group_svg(
-    title: str, y_label: str, group_stats: dict[str, dict[str, Any]], out_svg: pathlib.Path
+    title: str,
+    y_label: str,
+    group_stats: dict[str, dict[str, Any]],
+    out_svg: pathlib.Path,
+    label_map: dict[str, str] | None = None,
 ) -> None:
     W, H = 560.0, 320.0
-    ml, mr, mt, mb = 68.0, 24.0, 38.0, 56.0
+    ml, mr, mt, mb = 68.0, 24.0, 38.0, 62.0
     gw, gh = W - ml - mr, H - mt - mb
     keys = sorted(group_stats.keys())
+    disp_info = _disambiguate_group_labels(keys, max_len=16)
     hi_vals = [group_stats[k]["mean"] + (group_stats[k].get("sd") or 0.0) for k in keys]
     lo_vals = [min(0.0, group_stats[k]["mean"] - (group_stats[k].get("sd") or 0.0)) for k in keys]
     ymin, ymax = min(lo_vals), max(0.0, max(hi_vals)) * 1.12
@@ -2027,31 +2267,33 @@ def _render_group_svg(
             f'  <line x1="{ml}" y1="{yy:.1f}" x2="{ml + gw}" y2="{yy:.1f}" stroke="#e5e7eb" stroke-width="0.8"/>'
         )
         lines.append(
-            f'  <text x="{ml - 6}" y="{yy + 3.5:.1f}" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="9">{yv:.4g}</text>'
+            f'  <text x="{ml - 6}" y="{yy + 3.5:.1f}" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif" font-size="9">{html.escape(_format_num_safe(yv, ".4g"))}</text>'
         )
     bw = min(56.0, (gw / max(1, len(keys))) * 0.6)
     y0 = my(0.0)
     for i, gk in enumerate(keys):
         st = group_stats[gk]
+        dl = label_map.get(gk, disp_info[gk]["display_label"]) if label_map else disp_info[gk]["display_label"]
         cx = ml + (i + 0.5) * (gw / len(keys))
         yy = my(st["mean"])
         col = PALETTE[i % len(PALETTE)]
         sd_v = st.get("sd") or 0.0
+        mean_disp = _format_num_safe(st["mean"], ".2f")
         lines.append(
-            f'  <rect x="{cx - bw / 2:.1f}" y="{min(yy, y0):.1f}" width="{bw:.1f}" height="{abs(y0 - yy):.1f}" fill="{col}" stroke="#111" stroke-width="0.6" data-group="{html.escape(gk)}" data-mean="{st["mean"]}" data-sd="{sd_v}" data-median="{st.get("median", "")}" data-n="{st["n"]}"/>'
+            f'  <rect x="{cx - bw / 2:.1f}" y="{min(yy, y0):.1f}" width="{bw:.1f}" height="{abs(y0 - yy):.1f}" fill="{col}" stroke="#111" stroke-width="0.6" data-group="{html.escape(gk)}" data-display-label="{html.escape(dl)}" data-mean="{st["mean"]}" data-mean-display="{html.escape(mean_disp)}" data-sd="{sd_v}" data-median="{st.get("median", "")}" data-n="{st["n"]}"/>'
         )
         yt, yb = my(st["mean"] + sd_v), my(st["mean"] - sd_v)
         lines.append(
             f'  <line x1="{cx:.1f}" y1="{yt:.1f}" x2="{cx:.1f}" y2="{yb:.1f}" stroke="#111" stroke-width="1.1"/>'
         )
         lines.append(
-            f'  <text x="{cx:.1f}" y="{mt + gh + 16:.1f}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9">{html.escape(gk[:16])}</text>'
+            f'  <text x="{cx:.1f}" y="{mt + gh + 15:.1f}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="9">{html.escape(dl)}</text>'
         )
         lines.append(
-            f'  <text x="{cx:.1f}" y="{mt + gh + 29:.1f}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#555">n={st["n"]}</text>'
+            f'  <text x="{cx:.1f}" y="{mt + gh + 28:.1f}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#555">{html.escape(mean_disp)} (n={st["n"]})</text>'
         )
     lines.append(
-        '  <text x="68" y="312" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#555">Bars show mean +/- SD computed from cleaned analysis table (y=0 baseline preserved).</text>'
+        '  <text x="68" y="314" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#555">Bars show mean +/- SD computed from cleaned analysis table (y=0 baseline preserved).</text>'
     )
     lines.append("</svg>")
     write_text_lf(out_svg, "\n".join(lines))
@@ -2183,7 +2425,7 @@ def _render_heatmap_svg(
             )
             if m <= 14:
                 lines.append(
-                    f'  <text x="{x0 + cell / 2:.1f}" y="{y0 + cell / 2 + 3:.1f}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="{7.5 if m > 9 else 8.5}" fill="{fg}">{rv:.2f}</text>'
+                    f'  <text x="{x0 + cell / 2:.1f}" y="{y0 + cell / 2 + 3:.1f}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="{7.5 if m > 9 else 8.5}" fill="{fg}">{html.escape(_format_num_safe(rv, ".2f"))}</text>'
                 )
     lines.append("</svg>")
     write_text_lf(out_svg, "\n".join(lines))
@@ -2268,11 +2510,12 @@ def _lookup_field(target, hdr, warnings, ctx):
     return None
 
 
-ENGINE_VERSION = "4.1.1"
+ENGINE_VERSION = "5.0.0"
 
 
 def _match_query_rows(name, cfg, headers, records, columns, rows):
     """Compare declared raw fields, preserving text keys, numeric precision and multiplicity."""
+    from collections import Counter
     from decimal import Decimal, InvalidOperation
     out = dict(query=name, column="rows", metric="raw source", status="unverified",
                sql_value=len(rows), metric_value=len(records), reason="check_column_mapping")
@@ -2594,7 +2837,29 @@ def cmd_run(args: argparse.Namespace) -> int:
         }
     )
 
-    # Stage 2: Auditable non-silent cleaning & derived transforms (non-blocking on non-security edge cases)
+    # Stage 2: Auditable non-silent cleaning, derived transforms & step-level exclusion ledger
+    all_rows: list[tuple[int, dict[str, Any]]] = [(i + 1, r) for i, r in enumerate(recs)]
+    live_ids: set[int] = {rid for rid, _ in all_rows}
+    row_exclusions: dict[int, list[dict[str, Any]]] = {rid: [] for rid, _ in all_rows}
+    first_exclusion: dict[int, dict[str, Any] | None] = {rid: None for rid, _ in all_rows}
+
+    def _mem_sha(ids: set[int]) -> str:
+        return hashlib.sha256(json.dumps(sorted(ids), separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    stage_attrition: list[dict[str, Any]] = [
+        {
+            "stage": 0,
+            "op": "ingest_raw",
+            "before_n": n_raw,
+            "fail_any": 0,
+            "newly_excluded": 0,
+            "also_failed_earlier": 0,
+            "after_n": n_raw,
+            "after_sha256": _mem_sha(live_ids),
+            "detail": f"{src_path.name if src_path else 'missing'} sha256={src_sha[:12]}",
+        }
+    ]
+
     for si, st in enumerate(spec.get("cleaning_steps") or [], 1):
         op = str(st.get("op") or "").strip().lower()
         before = len(recs)
@@ -2604,6 +2869,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         detail = str(st.get("note") or "")
         step_status = "ok"
         ctx = f"cleaning step {si} ({op})"
+        triggered: dict[int, str] = {}
         try:
             if op == "mark_missing":
                 markers = st.get("tokens_by_column")
@@ -2617,10 +2883,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                     )
                 for c, items in markers.items():
                     tokens = {str(x).strip().casefold() for x in items}
-                    for r in recs:
-                        if r[c] is not None and str(r[c]).strip().casefold() in tokens:
+                    for rid, r in all_rows:
+                        if r.get(c) is not None and str(r[c]).strip().casefold() in tokens:
                             r[c] = ""
-                            affected += 1
+                            if rid in live_ids:
+                                affected += 1
                 detail = f"replaced {affected} cells in {list(markers)}"
             elif op == "left_join":
                 raw_on = st.get("on")
@@ -2755,17 +3022,27 @@ def cmd_run(args: argparse.Namespace) -> int:
                                                 seen_dst.add(dst_c)
                                                 out_field_map.append((c, dst_c))
                                             seen: set[tuple[str, ...]] = set()
-                                            for row in recs:
+                                            drop_unmatched = bool(st.get("drop_unmatched", False))
+                                            for rid, row in all_rows:
                                                 key = _make_key(row, on)
-                                                if key is not None:
-                                                    seen.add(key)
                                                 hit = lookup.get(key) if key is not None else None
-                                                if hit is not None:
-                                                    affected += 1
                                                 for src_c, dst_c in out_field_map:
                                                     row[dst_c] = hit[src_c] if hit is not None else ""
-                                            if affected < before and not st.get(
-                                                "allow_unmatched", False
+                                                if rid in live_ids:
+                                                    if key is not None:
+                                                        seen.add(key)
+                                                    if hit is not None:
+                                                        affected += 1
+                                                if drop_unmatched and hit is None:
+                                                    triggered[rid] = (
+                                                        f"left_join_unmatched:{st['file']}"
+                                                        if key is not None
+                                                        else f"left_join_missing_key:{st['file']}"
+                                                    )
+                                            if (
+                                                affected < before
+                                                and not st.get("allow_unmatched", False)
+                                                and not drop_unmatched
                                             ):
                                                 step_status = "partial_warning"
                                                 warnings.append(
@@ -2804,13 +3081,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                     mp[rk] = dv
                 if mp:
                     hdr = [mp.get(h, h) for h in hdr]
-                    for r in recs:
+                    for _, r in all_rows:
                         renamed = {mp.get(k, k): v for k, v in r.items()}
                         r.clear()
                         r.update(renamed)
                     origins = {mp.get(k, k): v for k, v in origins.items()}
                     units = {mp.get(k, k): v for k, v in units.items()}
-                    flag_columns = [mp.get(k, k) for k in flag_columns]
                     flag_columns = [mp.get(k, k) for k in flag_columns]
                     affected = len(mp)
                     detail = f"renamed {len(mp)} col(s)"
@@ -2819,15 +3095,22 @@ def cmd_run(args: argparse.Namespace) -> int:
                     detail = "soft-skipped: no valid column renames"
 
             elif op == "drop_exact_duplicates":
-                seen_t: set[tuple] = set()
-                kept = []
-                for r in recs:
+                seen_live: set[tuple[str, ...]] = set()
+                seen_all: set[tuple[str, ...]] = set()
+                for rid, r in all_rows:
                     t = tuple(str(r.get(h, "")).strip() for h in hdr)
-                    if t not in seen_t:
-                        seen_t.add(t)
-                        kept.append(r)
-                affected = before - len(kept)
-                recs = kept
+                    if rid in live_ids:
+                        if t in seen_live:
+                            triggered[rid] = "exact_duplicate"
+                        else:
+                            seen_live.add(t)
+                        seen_all.add(t)
+                    else:
+                        if t in seen_all:
+                            triggered[rid] = "exact_duplicate"
+                        else:
+                            seen_all.add(t)
+                affected = len(set(triggered) & live_ids)
 
             elif op == "drop_key_duplicates":
                 kcols, miss_k = _resolve_cols(st.get("columns") or [], hdr, warnings, ctx)
@@ -2844,25 +3127,38 @@ def cmd_run(args: argparse.Namespace) -> int:
                     policy = st.get("keep", "retain_conflicts")
                     if policy not in ("first", "last", "retain_conflicts"):
                         raise ValueError("keep must be first, last, or retain_conflicts")
-                    buckets = {}
-                    for i, r in enumerate(recs):
+                    buckets: dict[tuple[str, ...], list[tuple[int, dict[str, Any]]]] = {}
+                    for rid, r in all_rows:
+                        if rid not in live_ids:
+                            continue
                         if any(_is_missing(r.get(c)) for c in kcols):
                             incomplete += 1
                             continue
                         key = tuple(str(r.get(c, "")).strip() for c in kcols)
-                        buckets.setdefault(key, []).append(i)
-                    remove = set()
-                    for idx in buckets.values():
-                        if len(idx) < 2:
+                        buckets.setdefault(key, []).append((rid, r))
+                    remove_rids: set[int] = set()
+                    for items_k in buckets.values():
+                        if len(items_k) < 2:
                             continue
-                        conflict = any(recs[i] != recs[idx[0]] for i in idx[1:])
+                        conflict = any(r_item != items_k[0][1] for _, r_item in items_k[1:])
                         if conflict:
                             conflicts += 1
                             if policy == "retain_conflicts":
                                 continue
-                        remove.update(idx[:-1] if policy == "last" else idx[1:])
-                    recs = [r for i, r in enumerate(recs) if i not in remove]
-                    affected = before - len(recs)
+                        to_drop = items_k[:-1] if policy == "last" else items_k[1:]
+                        remove_rids.update(rid_d for rid_d, _ in to_drop)
+                    for rid_d in remove_rids:
+                        triggered[rid_d] = f"duplicate_key:{','.join(kcols)}"
+                    seen_k_all: set[tuple[str, ...]] = set(buckets.keys())
+                    for rid, r in all_rows:
+                        if rid in live_ids or any(_is_missing(r.get(c)) for c in kcols):
+                            continue
+                        key = tuple(str(r.get(c, "")).strip() for c in kcols)
+                        if key in seen_k_all:
+                            triggered[rid] = f"duplicate_key:{','.join(kcols)}"
+                        else:
+                            seen_k_all.add(key)
+                    affected = len(set(triggered) & live_ids)
                     if conflicts and policy == "retain_conflicts":
                         step_status = "partial_warning"
                         warnings.append(
@@ -2877,9 +3173,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                     step_status = "partial_warning"
                     warnings.append(f"{ctx}: skipped unknown column(s) {miss_c}")
                 if cols and not miss_c:
-                    kept = [r for r in recs if not any(_is_missing(r.get(c)) for c in cols)]
-                    affected = before - len(kept)
-                    recs = kept
+                    for rid, r in all_rows:
+                        miss_cs = [c for c in cols if _is_missing(r.get(c))]
+                        if miss_cs:
+                            triggered[rid] = f"missing:{','.join(miss_cs)}"
+                    affected = len(set(triggered) & live_ids)
                     detail = f"cols={cols}"
                 else:
                     step_status = "partial_warning"
@@ -2897,10 +3195,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                         continue
                     fv = statistics.median(nums) if op == "impute_median" else statistics.mean(nums)
                     fill_vals[c] = fv
-                    for r in recs:
+                    for rid, r in all_rows:
                         if _is_missing(r.get(c)):
                             r[c] = fv
-                            affected += 1
+                            if rid in live_ids:
+                                affected += 1
                 detail = f"filled={fill_vals}"
 
             elif op == "flag_outliers_iqr":
@@ -2940,14 +3239,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                     raise ValueError("IQR fences need at least four numeric values")
                 hdr.append(fcol)
                 flag_columns.append(fcol)
-                for r in recs:
+                for rid, r in all_rows:
                     flagged = any(
                         (x is not None and (x < lo or x > hi))
                         for c, (lo, hi) in bounds.items()
                         for x in [_to_float(r.get(c))]
                     )
                     r[fcol] = flagged
-                    if flagged:
+                    if flagged and rid in live_ids:
                         affected += 1
                 detail = f"non-destructive k={k_f} flag_col={fcol} bounds_cols={list(bounds.keys())}"
 
@@ -2959,9 +3258,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                     detail = f"soft-skipped: missing flag column `{raw_fcol}`"
                     warnings.append(f"{ctx}: missing flag column `{raw_fcol}`; step skipped")
                 else:
-                    kept = [r for r in recs if not _as_flag(r.get(fcol))]
-                    affected = before - len(kept)
-                    recs = kept
+                    for rid, r in all_rows:
+                        if _as_flag(r.get(fcol)):
+                            triggered[rid] = f"flagged_outlier:{fcol}"
+                    affected = len(set(triggered) & live_ids)
                     detail = f"explicitly dropped rows where {fcol}=True"
 
             elif op == "filter_range":
@@ -2978,18 +3278,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                     detail = f"soft-skipped: unknown filter column `{st.get('column')}`"
                     warnings.append(f"{ctx}: unknown filter column `{st.get('column')}`; step skipped")
                 else:
-                    kept = []
-                    for r in recs:
+                    for rid, r in all_rows:
                         x = _to_float(r.get(c))
                         if (
                             x is None
                             or (lo is not None and x < float(lo))
                             or (hi is not None and x > float(hi))
                         ):
-                            continue
-                        kept.append(r)
-                    affected = before - len(kept)
-                    recs = kept
+                            triggered[rid] = f"filter_range:{c}[{lo},{hi}]"
+                    affected = len(set(triggered) & live_ids)
                     detail = f"{c} in [{lo}, {hi}]"
 
             elif op == "filter_category":
@@ -3003,16 +3300,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                     detail = f"soft-skipped: unknown filter column `{st.get('column')}`"
                     warnings.append(f"{ctx}: unknown filter column `{st.get('column')}`; step skipped")
                 else:
-                    kept = []
-                    for r in recs:
+                    for rid, r in all_rows:
                         sv = str(r.get(c, "")).strip()
-                        if inc and sv not in inc:
-                            continue
-                        if exc and sv in exc:
-                            continue
-                        kept.append(r)
-                    affected = before - len(kept)
-                    recs = kept
+                        if (inc and sv not in inc) or (exc and sv in exc):
+                            triggered[rid] = f"filter_category:{c}"
+                    affected = len(set(triggered) & live_ids)
                     detail = f"{c} include={sorted(inc)[:5]} exclude={sorted(exc)[:5]}"
 
             elif op == "derive_column":
@@ -3049,7 +3341,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         units[new_col] = str(st["unit"])
                     origins[new_col] = (f"step {si}", str(st["expr"]))
                     n_null = 0
-                    for r in recs:
+                    for rid, r in all_rows:
                         rmap = {
                             k: v
                             for k in hdr
@@ -3059,10 +3351,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                         val = _safe_eval_row_expr(expr, rmap)
                         if val is None:
                             r[new_col] = ""
-                            n_null += 1
+                            if rid in live_ids:
+                                n_null += 1
                         else:
                             r[new_col] = val
-                            affected += 1
+                            if rid in live_ids:
+                                affected += 1
                     detail = f"{new_col} = {expr} (computed={affected}, null={n_null})"
                     if n_null:
                         warnings.append(
@@ -3098,7 +3392,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         hdr.append(zc)
                         origins[zc] = (f"step {si}", f"z({c})")
                         units[zc] = "1"
-                        for r in recs:
+                        for _, r in all_rows:
                             x = _to_float(r.get(c))
                             r[zc] = (x - mu) / sd if (x is not None and sd > 0) else ""
                         affected += len(nums)
@@ -3116,6 +3410,16 @@ def cmd_run(args: argparse.Namespace) -> int:
             detail = f"soft-skipped after exception: {exc}"
             warnings.append(f"{ctx}: unexpected error soft-skipped ({exc})")
 
+        hits = set(triggered.keys())
+        newly = hits & live_ids
+        overlap_hits = hits - live_ids
+        live_ids.difference_update(newly)
+        for rid in sorted(hits):
+            ev = {"step": si, "op": op, "reason": triggered[rid]}
+            row_exclusions[rid].append(ev)
+            if first_exclusion[rid] is None:
+                first_exclusion[rid] = ev
+        recs = [r for rid, r in all_rows if rid in live_ids]
         remaining = {original_rows[id(r)] for r in recs}
         for i in active_before - remaining:
             dropped[i] = (si, op)
@@ -3131,7 +3435,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     **(join_data or {}),
                 )
             )
-            if len(recs) != before:
+            if len(recs) != before and not st.get("drop_unmatched", False):
                 raise ValueError("A left join changed row count")
         ledger.append(
             {
@@ -3144,6 +3448,68 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "detail": detail,
             }
         )
+        stage_attrition.append(
+            {
+                "stage": si,
+                "op": op,
+                "before_n": before,
+                "fail_any": len(hits),
+                "newly_excluded": len(newly),
+                "also_failed_earlier": len(overlap_hits),
+                "after_n": len(live_ids),
+                "after_sha256": _mem_sha(live_ids),
+                "detail": detail,
+            }
+        )
+
+    # Build step-level exclusion ledger (first_exclusion_step vs all_triggered_exclusion_steps) + deterministic replay check
+    exclusion_rows: list[dict[str, Any]] = []
+    for rid, _ in all_rows:
+        fe = first_exclusion[rid]
+        all_ev = row_exclusions[rid]
+        exclusion_rows.append(
+            {
+                "source_row": rid,
+                "outcome": "excluded" if fe is not None else "included",
+                "first_exclusion_step": fe["step"] if fe is not None else "",
+                "first_exclusion_op": fe["op"] if fe is not None else "",
+                "first_exclusion_reason": fe["reason"] if fe is not None else "",
+                "all_triggered_exclusion_steps": "|".join(str(e["step"]) for e in all_ev),
+                "all_triggered_reasons": "|".join(f"S{e['step']}:{e['reason']}" for e in all_ev),
+                "overlap_count": max(0, len(all_ev) - 1),
+            }
+        )
+    replayed_live = {rid for rid, _ in all_rows if not row_exclusions[rid]}
+    replayed_excl = {rid for rid, _ in all_rows if first_exclusion[rid] is not None}
+    replay_ok = (
+        replayed_live == live_ids
+        and replayed_live.isdisjoint(replayed_excl)
+        and (len(replayed_live) + len(replayed_excl) == n_raw)
+        and (sum(s["newly_excluded"] for s in stage_attrition) == len(replayed_excl))
+        and (_mem_sha(replayed_live) == stage_attrition[-1]["after_sha256"])
+        and (len(recs) == len(live_ids))
+    )
+    stage_traj = (
+        " -> ".join([str(n_raw)] + [str(s["after_n"]) for s in stage_attrition[1:]])
+        if len(stage_attrition) > 1
+        else f"{n_raw} -> {len(recs)}"
+    )
+    exclusion_summary = {
+        "raw_n": n_raw,
+        "included_n": len(recs),
+        "excluded_n": len(replayed_excl),
+        "multi_cause_excluded_rows": sum(1 for rid in row_exclusions if len(row_exclusions[rid]) > 1),
+        "overlapping_trigger_count": sum(s["also_failed_earlier"] for s in stage_attrition),
+        "stage_trajectory": stage_traj,
+        "stages": stage_attrition,
+        "replay_check": {
+            "deterministic_replay_match": replay_ok,
+            "final_membership_sha256": stage_attrition[-1]["after_sha256"],
+            "raw_n": n_raw,
+            "included_n": len(recs),
+            "excluded_n": len(replayed_excl),
+        },
+    }
 
     # Stage 3: Assumption-checked analyses + flat metrics registry + Holm-Bonferroni
     unknown = sorted(unrecognized_units - set(hdr))
@@ -3155,35 +3521,84 @@ def cmd_run(args: argparse.Namespace) -> int:
         {
             "stage": 2,
             "name": "cleaning_and_transforms",
-            "status": "review" if blocked_joins else "ok" if clean_warns == 0 else "partial_warning",
+            "status": (
+                "review"
+                if (blocked_joins or not replay_ok)
+                else ("ok" if clean_warns == 0 else "partial_warning")
+            ),
             "skipped_joins": blocked_joins,
             "rows_before": n_raw,
             "rows_after": len(recs),
             "steps_applied": len(ledger) - 1,
+            "multi_cause_excluded": exclusion_summary["multi_cause_excluded_rows"],
+            "deterministic_replay_match": replay_ok,
         }
     )
-    metrics_reg: dict[str, Any] = {
-        "n_rows_raw": n_raw,
-        "n_rows_clean": len(recs),
-        "n_rows_removed": n_raw - len(recs),
-        "n_cols": len(hdr),
-        "n_outliers_flagged": sum(
-            any(_as_flag(r.get(f)) for f in (flag_columns or ["_is_outlier"])) for r in recs
-        ),
-        "parity.pairs_checked": len(source_parity),
-        "parity.all_row_counts_match": all(bool(p.get("row_count_match")) for p in source_parity)
-        if source_parity
-        else True,
-    }
+    src_label = src_path.name if src_path else "missing"
+    metrics_reg: dict[str, Any] = {}
+    metric_provenance: dict[str, dict[str, Any]] = {}
+    full_group_index: dict[tuple[str, str, str, str], str] = {}
+
+    def _reg(
+        key: str,
+        value: Any,
+        *,
+        analysis_id: str,
+        filter_stage: str,
+        stage_rows_eligible: int,
+        field: str,
+        metric: str,
+        n: int,
+        eligible_rows: int,
+        missing_in_field: int = 0,
+        unit: str = "",
+        group_identity: dict[str, str] | None = None,
+        group_canonical_key: str = "",
+        source_table: str | None = None,
+        source_sha: str | None = None,
+    ) -> None:
+        _register_metric(
+            metrics_reg,
+            metric_provenance,
+            full_group_index,
+            key=key,
+            value=value,
+            analysis_id=analysis_id,
+            source_table=source_table or src_label,
+            source_sha=source_sha if source_sha is not None else src_sha,
+            filter_stage=filter_stage,
+            stage_rows_eligible=stage_rows_eligible,
+            field=field,
+            metric=metric,
+            n=n,
+            eligible_rows=eligible_rows,
+            missing_in_field=missing_in_field,
+            unit=unit,
+            group_identity=group_identity,
+            group_canonical_key=group_canonical_key,
+        )
+
+    post_clean_stage = f"post_cleaning(steps={len(ledger) - 1})"
+    n_outliers_clean = sum(
+        any(_as_flag(r.get(f)) for f in (flag_columns or ["_is_outlier"])) for r in recs
+    )
+    _reg("n_rows_raw", n_raw, analysis_id="GLOBAL", filter_stage="stage_0_raw_ingest", stage_rows_eligible=n_raw, field="_rows", metric="n_rows_raw", n=n_raw, eligible_rows=n_raw, unit="rows")
+    _reg("n_rows_clean", len(recs), analysis_id="GLOBAL", filter_stage=post_clean_stage, stage_rows_eligible=len(recs), field="_rows", metric="n_rows_clean", n=len(recs), eligible_rows=len(recs), unit="rows")
+    _reg("n_rows_removed", n_raw - len(recs), analysis_id="GLOBAL", filter_stage=post_clean_stage, stage_rows_eligible=n_raw, field="_rows", metric="n_rows_removed", n=n_raw - len(recs), eligible_rows=n_raw, unit="rows")
+    _reg("n_cols", len(hdr), analysis_id="GLOBAL", filter_stage=post_clean_stage, stage_rows_eligible=len(recs), field="_cols", metric="n_cols", n=len(hdr), eligible_rows=len(hdr), unit="columns")
+    _reg("n_outliers_flagged", n_outliers_clean, analysis_id="GLOBAL", filter_stage=post_clean_stage, stage_rows_eligible=len(recs), field="_is_outlier", metric="n_outliers_flagged", n=n_outliers_clean, eligible_rows=len(recs), unit="rows")
+    _reg("parity.pairs_checked", len(source_parity), analysis_id="GLOBAL", filter_stage="stage_1_parity", stage_rows_eligible=n_raw, field="_parity", metric="pairs_checked", n=len(source_parity), eligible_rows=len(source_parity))
+    _reg("parity.all_row_counts_match", all(bool(p.get("row_count_match")) for p in source_parity) if source_parity else True, analysis_id="GLOBAL", filter_stage="stage_1_parity", stage_rows_eligible=n_raw, field="_parity", metric="all_row_counts_match", n=len(source_parity), eligible_rows=len(source_parity))
     for sq in sql_audit_out:
         sq_id = sq.get("id", "SQL")
+        sq_file = str(sq.get("file") or src_label)
         if "row_count" in sq:
-            metrics_reg[f"{sq_id}.row_count"] = sq["row_count"]
+            _reg(f"{sq_id}.row_count", sq["row_count"], analysis_id=sq_id, filter_stage="stage_1_sql_audit", stage_rows_eligible=int(sq["row_count"]), field="_rows", metric="row_count", n=int(sq["row_count"]), eligible_rows=int(sq["row_count"]), unit="rows", source_table=sq_file)
         srows = sq.get("sample_rows") or []
         if sq.get("row_count") == 1 and srows and isinstance(srows[0], dict):
             for ck, cv in srows[0].items():
                 if isinstance(cv, (int, float)) and not isinstance(cv, bool):
-                    metrics_reg[f"{sq_id}.{ck}"] = cv
+                    _reg(f"{sq_id}.{ck}", cv, analysis_id=sq_id, filter_stage="stage_1_sql_audit", stage_rows_eligible=1, field=str(ck), metric=str(ck), n=1, eligible_rows=1, source_table=sq_file)
 
     secondary_cache: dict[str, tuple[list[str], list[dict[str, Any]]]] = {}
     secondary_files_used: list[pathlib.Path] = []
@@ -3327,7 +3742,27 @@ def cmd_run(args: argparse.Namespace) -> int:
                 if an.get("exclude_flagged_outliers")
                 else a_recs
             )
-            res_a.update(selected_rows=len(sub_recs), flagged_excluded=len(a_recs) - len(sub_recs))
+            a_src_sha = (
+                sha256_file(input_dir / a_src_label)
+                if (is_secondary and input_dir and (input_dir / a_src_label).is_file())
+                else src_sha
+            )
+            excl_out = bool(an.get("exclude_flagged_outliers"))
+            filter_stage = (
+                f"post_cleaning_exclude_outliers({flag})"
+                if excl_out
+                else (
+                    f"secondary_table({a_src_label})"
+                    if is_secondary
+                    else f"post_cleaning(steps={len(ledger) - 1})"
+                )
+            )
+            res_a.update(
+                selected_rows=len(sub_recs),
+                flagged_excluded=len(a_recs) - len(sub_recs),
+                filter_stage=filter_stage,
+                eligible_rows=len(sub_recs),
+            )
             if not sub_recs:
                 res_a.update(status="partial_warning", error="empty_analysis_subset")
                 warnings.append(f"analysis {aid}: no rows remain after flag exclusion")
@@ -3342,10 +3777,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                 dmap = {}
                 for c in cols:
                     nums = [x for x in (_to_float(r.get(c)) for r in sub_recs) if x is not None]
+                    unit_c = field_units.get(c, "")
                     if nums:
                         ds = _describe_nums(nums)
                         ds.update(
-                            unit=field_units.get(c, ""),
+                            unit=unit_c,
+                            eligible_rows=len(sub_recs),
+                            missing_in_field=len(sub_recs) - len(nums),
                             excluded_from_source=len(a_recs) - ds["n"],
                             missing=sum(_is_missing(r.get(c)) for r in sub_recs),
                             invalid_numeric=sum(
@@ -3355,8 +3793,147 @@ def cmd_run(args: argparse.Namespace) -> int:
                         )
                         dmap[c] = ds
                         for sk in ("mean", "sd", "median", "iqr", "min", "max", "n", "iqr_outliers"):
-                            metrics_reg[f"{aid}.{c}.{sk}"] = ds[sk]
+                            _reg(
+                                f"{aid}.{c}.{sk}",
+                                ds[sk],
+                                analysis_id=aid,
+                                filter_stage=filter_stage,
+                                stage_rows_eligible=len(sub_recs),
+                                field=c,
+                                metric=sk,
+                                n=len(nums),
+                                eligible_rows=len(sub_recs),
+                                missing_in_field=len(sub_recs) - len(nums),
+                                unit=unit_c,
+                                source_table=a_src_label,
+                                source_sha=a_src_sha,
+                            )
+                        _reg(
+                            f"{aid}.{c}.eligible_rows",
+                            len(sub_recs),
+                            analysis_id=aid,
+                            filter_stage=filter_stage,
+                            stage_rows_eligible=len(sub_recs),
+                            field=c,
+                            metric="eligible_rows",
+                            n=len(nums),
+                            eligible_rows=len(sub_recs),
+                            missing_in_field=len(sub_recs) - len(nums),
+                            unit=unit_c,
+                            source_table=a_src_label,
+                            source_sha=a_src_sha,
+                        )
+                        _reg(
+                            f"{aid}.{c}.unit",
+                            unit_c,
+                            analysis_id=aid,
+                            filter_stage=filter_stage,
+                            stage_rows_eligible=len(sub_recs),
+                            field=c,
+                            metric="unit",
+                            n=len(nums),
+                            eligible_rows=len(sub_recs),
+                            missing_in_field=len(sub_recs) - len(nums),
+                            unit=unit_c,
+                            source_table=a_src_label,
+                            source_sha=a_src_sha,
+                        )
                 res_a["summary"] = dmap
+                # Optional grouped describe (supports multi-column group_by with order-independent provenance)
+                raw_gb = an.get("group_by")
+                gb_raw_list = (
+                    [raw_gb]
+                    if isinstance(raw_gb, str) and raw_gb
+                    else (list(raw_gb) if isinstance(raw_gb, list) else [])
+                )
+                if gb_raw_list:
+                    gb_cols, miss_gb = _resolve_cols(gb_raw_list, a_hdr, warnings, f"analysis {aid} group_by")
+                    if miss_gb or not gb_cols:
+                        warnings.append(f"analysis {aid}: group_by missing column(s) {miss_gb}")
+                    else:
+                        gb_buckets: dict[str, tuple[dict[str, str], list[dict[str, Any]]]] = {}
+                        for r in sub_recs:
+                            if any(_is_missing(r.get(gc)) for gc in gb_cols):
+                                continue
+                            gdict, gcanon = _canonical_group_identity(
+                                {gc: str(r.get(gc, "")).strip() for gc in gb_cols}
+                            )
+                            gb_buckets.setdefault(gcanon, (gdict, []))[1].append(r)
+                        sorted_g = sorted(gb_buckets.keys())
+                        g_label_info = _disambiguate_group_labels(sorted_g, max_len=24)
+                        res_a["group_label_map"] = g_label_info
+                        grouped_out: dict[str, Any] = {}
+                        for gcanon in sorted_g:
+                            gdict, grows = gb_buckets[gcanon]
+                            slug = g_label_info[gcanon]["metric_slug"]
+                            grouped_out[gcanon] = {
+                                "group_identity": gdict,
+                                "display_label": g_label_info[gcanon]["display_label"],
+                                "eligible_rows": len(grows),
+                                "columns": {},
+                            }
+                            for c in cols:
+                                unit_c = field_units.get(c, "")
+                                nums = [x for x in (_to_float(r.get(c)) for r in grows) if x is not None]
+                                if nums:
+                                    ds_g = _describe_nums(nums)
+                                    ds_g["eligible_rows"] = len(grows)
+                                    ds_g["missing_in_field"] = len(grows) - len(nums)
+                                    ds_g["unit"] = unit_c
+                                    grouped_out[gcanon]["columns"][c] = ds_g
+                                    for sk in ("mean", "sd", "median", "iqr", "min", "max", "n"):
+                                        _reg(
+                                            f"{aid}.group.{slug}.{c}.{sk}",
+                                            ds_g[sk],
+                                            analysis_id=aid,
+                                            filter_stage=filter_stage,
+                                            stage_rows_eligible=len(sub_recs),
+                                            field=c,
+                                            metric=sk,
+                                            n=len(nums),
+                                            eligible_rows=len(grows),
+                                            missing_in_field=len(grows) - len(nums),
+                                            unit=unit_c,
+                                            group_identity=gdict,
+                                            group_canonical_key=gcanon,
+                                            source_table=a_src_label,
+                                            source_sha=a_src_sha,
+                                        )
+                                    _reg(
+                                        f"{aid}.group.{slug}.{c}.eligible_rows",
+                                        len(grows),
+                                        analysis_id=aid,
+                                        filter_stage=filter_stage,
+                                        stage_rows_eligible=len(sub_recs),
+                                        field=c,
+                                        metric="eligible_rows",
+                                        n=len(nums),
+                                        eligible_rows=len(grows),
+                                        missing_in_field=len(grows) - len(nums),
+                                        unit=unit_c,
+                                        group_identity=gdict,
+                                        group_canonical_key=gcanon,
+                                        source_table=a_src_label,
+                                        source_sha=a_src_sha,
+                                    )
+                                    _reg(
+                                        f"{aid}.group.{slug}.{c}.unit",
+                                        unit_c,
+                                        analysis_id=aid,
+                                        filter_stage=filter_stage,
+                                        stage_rows_eligible=len(sub_recs),
+                                        field=c,
+                                        metric="unit",
+                                        n=len(nums),
+                                        eligible_rows=len(grows),
+                                        missing_in_field=len(grows) - len(nums),
+                                        unit=unit_c,
+                                        group_identity=gdict,
+                                        group_canonical_key=gcanon,
+                                        source_table=a_src_label,
+                                        source_sha=a_src_sha,
+                                    )
+                        res_a["grouped_summary"] = grouped_out
                 if miss_c:
                     res_a.update(status="partial_warning")
                 if not dmap:
@@ -3364,26 +3941,64 @@ def cmd_run(args: argparse.Namespace) -> int:
                     warnings.append(f"analysis {aid}: no numeric columns found to describe")
 
             elif kind == "group_compare":
-                gcol = _resolve_col(an.get("group_col"), a_hdr, warnings, f"analysis {aid} group_col")
+                raw_gcols = an.get("group_cols")
+                if isinstance(raw_gcols, list) and raw_gcols:
+                    gcols, miss_gc = _resolve_cols(raw_gcols, a_hdr, warnings, f"analysis {aid} group_cols")
+                    if miss_gc:
+                        gcols = []
+                else:
+                    gcol_single = _resolve_col(
+                        an.get("group_col"), a_hdr, warnings, f"analysis {aid} group_col"
+                    )
+                    gcols = [gcol_single] if gcol_single is not None else []
+                gcol_label = "+".join(gcols) if gcols else str(an.get("group_col") or "")
                 vcol = _resolve_col(an.get("value_col"), a_hdr, warnings, f"analysis {aid} value_col")
-                if gcol is None or vcol is None:
+                unit_v = field_units.get(vcol, "") if vcol else ""
+                if not gcols or vcol is None:
                     res_a.update(
                         status="partial_warning",
-                        error=f"missing column(s): {an.get('group_col')}, {an.get('value_col')}",
+                        error=f"missing column(s): {an.get('group_col') or raw_gcols}, {an.get('value_col')}",
                     )
                     warnings.append(
-                        f"analysis {aid}: missing column {an.get('group_col')}/{an.get('value_col')}; soft-skipped"
+                        f"analysis {aid}: missing column {an.get('group_col') or raw_gcols}/{an.get('value_col')}; soft-skipped"
                     )
                 else:
                     grps: dict[str, list[float]] = {}
+                    grp_eligible: dict[str, int] = {}
+                    grp_identities: dict[str, dict[str, str]] = {}
+                    grp_canon_keys: dict[str, str] = {}
                     for r in sub_recs:
-                        gval, x = r.get(gcol), _to_float(r.get(vcol))
-                        if not _is_missing(gval) and x is not None:
-                            grps.setdefault(str(gval).strip(), []).append(x)
-                    present = {str(r[gcol]).strip() for r in a_recs if not _is_missing(r.get(gcol))}
-                    res_a.update(group_col=gcol, value_col=vcol, n=sum(map(len, grps.values())))
+                        if any(_is_missing(r.get(gc)) for gc in gcols):
+                            continue
+                        gdict, gcanon = _canonical_group_identity(
+                            {gc: str(r.get(gc, "")).strip() for gc in gcols}
+                        )
+                        gkey = str(r.get(gcols[0], "")).strip() if len(gcols) == 1 else gcanon
+                        grp_eligible[gkey] = grp_eligible.get(gkey, 0) + 1
+                        grp_identities[gkey] = gdict
+                        grp_canon_keys[gkey] = gcanon
+                        x = _to_float(r.get(vcol))
+                        if x is not None:
+                            grps.setdefault(gkey, []).append(x)
+                    present_all: set[str] = set()
+                    for r in a_recs:
+                        if any(_is_missing(r.get(gc)) for gc in gcols):
+                            continue
+                        if len(gcols) == 1:
+                            present_all.add(str(r.get(gcols[0], "")).strip())
+                        else:
+                            _, gc_p = _canonical_group_identity(
+                                {gc: str(r.get(gc, "")).strip() for gc in gcols}
+                            )
+                            present_all.add(gc_p)
+                    present = present_all
                     res_a.update(
+                        group_col=gcol_label,
+                        value_col=vcol,
+                        n=sum(map(len, grps.values())),
+                        unit=unit_v,
                         group_counts={g: len(grps.get(g, [])) for g in sorted(present)},
+                        group_eligible_counts={g: grp_eligible.get(g, 0) for g in sorted(present)},
                         n_excluded=len(a_recs) - sum(map(len, grps.values())),
                     )
                     if len(present) < 2 or any(len(grps.get(g, [])) < 2 for g in present):
@@ -3392,17 +4007,79 @@ def cmd_run(args: argparse.Namespace) -> int:
                         analyses_out.append(res_a)
                         continue
                     primary = an.get("primary_test", "auto")
-                    g_stats_map = {k: _describe_nums(v) for k, v in sorted(grps.items())}
-                    for gi_idx, (gk, gs) in enumerate(g_stats_map.items(), 1):
-                        safe_g = re.sub(r"[^\w]+", "_", gk) or f"g{gi_idx}"
-                        if f"{aid}.group.{safe_g}.n" in metrics_reg:
-                            safe_g = f"{safe_g}_{gi_idx}"
-                            warnings.append(
-                                f"analysis {aid}: group metric name collision disambiguated to `{safe_g}`"
-                            )
+                    sorted_gkeys = sorted(grps.keys())
+                    g_label_info = _disambiguate_group_labels(sorted_gkeys, max_len=16)
+                    disp_map = {k: v["display_label"] for k, v in g_label_info.items()}
+                    res_a["group_label_map"] = g_label_info
+                    if any(v["disambiguated"] for v in g_label_info.values()):
+                        warnings.append(
+                            f"analysis {aid}: disambiguated colliding group labels: {[v['display_label'] for v in g_label_info.values() if v['disambiguated']]}"
+                        )
+                    g_stats_map = {k: _describe_nums(grps[k]) for k in sorted_gkeys}
+                    for gk, gs in g_stats_map.items():
+                        safe_g = g_label_info[gk]["metric_slug"]
+                        gdict = grp_identities[gk]
+                        gcanon = grp_canon_keys[gk]
+                        elig_g = grp_eligible.get(gk, gs["n"])
+                        miss_g = max(0, elig_g - gs["n"])
+                        gs["eligible_rows"] = elig_g
+                        gs["missing_in_field"] = miss_g
+                        gs["unit"] = unit_v
+                        gs["display_label"] = disp_map[gk]
                         for sk in ("mean", "sd", "median", "n"):
-                            metrics_reg[f"{aid}.group.{safe_g}.{sk}"] = gs[sk]
-                    gkeys: list[str] = sorted(grps)
+                            _reg(
+                                f"{aid}.group.{safe_g}.{sk}",
+                                gs[sk],
+                                analysis_id=aid,
+                                filter_stage=filter_stage,
+                                stage_rows_eligible=len(sub_recs),
+                                field=vcol,
+                                metric=sk,
+                                n=gs["n"],
+                                eligible_rows=elig_g,
+                                missing_in_field=miss_g,
+                                unit=unit_v,
+                                group_identity=gdict,
+                                group_canonical_key=gcanon,
+                                source_table=a_src_label,
+                                source_sha=a_src_sha,
+                            )
+                        _reg(
+                            f"{aid}.group.{safe_g}.eligible_rows",
+                            elig_g,
+                            analysis_id=aid,
+                            filter_stage=filter_stage,
+                            stage_rows_eligible=len(sub_recs),
+                            field=vcol,
+                            metric="eligible_rows",
+                            n=gs["n"],
+                            eligible_rows=elig_g,
+                            missing_in_field=miss_g,
+                            unit=unit_v,
+                            group_identity=gdict,
+                            group_canonical_key=gcanon,
+                            source_table=a_src_label,
+                            source_sha=a_src_sha,
+                        )
+                        _reg(
+                            f"{aid}.group.{safe_g}.unit",
+                            unit_v,
+                            analysis_id=aid,
+                            filter_stage=filter_stage,
+                            stage_rows_eligible=len(sub_recs),
+                            field=vcol,
+                            metric="unit",
+                            n=gs["n"],
+                            eligible_rows=elig_g,
+                            missing_in_field=miss_g,
+                            unit=unit_v,
+                            group_identity=gdict,
+                            group_canonical_key=gcanon,
+                            source_table=a_src_label,
+                            source_sha=a_src_sha,
+                        )
+                    tot_valid_n = sum(len(v) for v in grps.values())
+                    gkeys: list[str] = sorted_gkeys
                     if len(grps) == 2:
                         req_order = an.get("group_order")
                         if req_order is not None:
@@ -3433,12 +4110,29 @@ def cmd_run(args: argparse.Namespace) -> int:
                             warnings.append(f"{aid}: {st_res['error']}")
                         if "p_primary" in st_res and st_res["p_primary"] is not None:
                             hyp_pvals.append((aid, float(st_res["p_primary"])))
-                            metrics_reg[f"{aid}.p_primary"] = float(st_res["p_primary"])
-                            metrics_reg[f"{aid}.p_welch"] = st_res["p_welch"]
-                            metrics_reg[f"{aid}.p_mwu"] = float(st_res["p_mwu"])
-                            metrics_reg[f"{aid}.cohens_d"] = st_res["cohens_d"]
-                            metrics_reg[f"{aid}.rank_biserial"] = st_res["rank_biserial"]
-                            metrics_reg[f"{aid}.diff_mean"] = st_res["diff_mean"]
+                            for mk, mv in [
+                                ("p_primary", float(st_res["p_primary"])),
+                                ("p_welch", st_res["p_welch"]),
+                                ("p_mwu", float(st_res["p_mwu"])),
+                                ("cohens_d", st_res["cohens_d"]),
+                                ("rank_biserial", st_res["rank_biserial"]),
+                                ("diff_mean", st_res["diff_mean"]),
+                            ]:
+                                _reg(
+                                    f"{aid}.{mk}",
+                                    mv,
+                                    analysis_id=aid,
+                                    filter_stage=filter_stage,
+                                    stage_rows_eligible=len(sub_recs),
+                                    field=vcol,
+                                    metric=mk,
+                                    n=tot_valid_n,
+                                    eligible_rows=len(sub_recs),
+                                    missing_in_field=len(sub_recs) - tot_valid_n,
+                                    unit=unit_v if mk == "diff_mean" else "",
+                                    source_table=a_src_label,
+                                    source_sha=a_src_sha,
+                                )
                             stat_s = (
                                 f"U={_fmt_num(st_res['mwu_u'], '.6g')}"
                                 if st_res["recommended_test"] == "mann_whitney_u"
@@ -3455,7 +4149,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                                 {
                                     "id": aid,
                                     "type": "group_compare_2",
-                                    "target": f"{vcol}~{gcol}",
+                                    "target": f"{vcol}~{gcol_label}",
                                     "recommended": st_res["recommended_test"],
                                     "stat": stat_s,
                                     "effect": eff_s,
@@ -3463,12 +4157,21 @@ def cmd_run(args: argparse.Namespace) -> int:
                                 }
                             )
                         _render_group_svg(
-                            f"{vcol} by {gcol}", vcol, g_stats_map, output_dir / f"chart_{aid}.svg"
+                            f"{vcol} by {gcol_label}",
+                            vcol,
+                            g_stats_map,
+                            output_dir / f"chart_{aid}.svg",
+                            label_map=disp_map,
                         )
                         artifacts.append(f"chart_{aid}.svg")
                         artifacts.extend(
                             _try_mpl_group_and_box(
-                                f"{vcol} by {gcol}", vcol, grps, output_dir, f"chart_{aid}"
+                                f"{vcol} by {gcol_label}",
+                                vcol,
+                                grps,
+                                output_dir,
+                                f"chart_{aid}",
+                                label_map=disp_map,
                             )
                         )
                     else:
@@ -3478,47 +4181,80 @@ def cmd_run(args: argparse.Namespace) -> int:
                                 f"{aid}: small groups, interpret asymptotic Kruskal-Wallis with caution"
                             )
                         if st_res.get("welch_anova"):
-                            metrics_reg[f"{aid}.p_welch_anova"] = st_res["welch_anova"]["p_value"]
+                            _reg(
+                                f"{aid}.p_welch_anova",
+                                st_res["welch_anova"]["p_value"],
+                                analysis_id=aid,
+                                filter_stage=filter_stage,
+                                stage_rows_eligible=len(sub_recs),
+                                field=vcol,
+                                metric="p_welch_anova",
+                                n=tot_valid_n,
+                                eligible_rows=len(sub_recs),
+                                missing_in_field=len(sub_recs) - tot_valid_n,
+                                source_table=a_src_label,
+                                source_sha=a_src_sha,
+                            )
+                        st_res["group_stats"] = g_stats_map
                         res_a.update(st_res)
                         if st_res.get("error"):
                             res_a.update(status="partial_warning")
                             warnings.append(f"{aid}: {st_res['error']}")
                         if "p_primary" in st_res and st_res["p_primary"] is not None:
                             hyp_pvals.append((aid, float(st_res["p_primary"])))
-                            metrics_reg[f"{aid}.p_primary"] = float(st_res["p_primary"])
-                            metrics_reg[f"{aid}.p_anova"] = float(st_res["p_anova"])
-                            metrics_reg[f"{aid}.p_kruskal"] = float(st_res["p_kruskal"])
-                            metrics_reg[f"{aid}.p_kw"] = float(st_res["p_kruskal"])
-                            metrics_reg[f"{aid}.anova_f"] = st_res["anova_f"]
-                            metrics_reg[f"{aid}.kruskal_h"] = st_res["kruskal_h"]
-                            metrics_reg[f"{aid}.eta_squared"] = st_res["eta_squared"]
-                            metrics_reg[f"{aid}.epsilon_squared"] = st_res["epsilon_squared"]
+                            for mk, mv in [
+                                ("p_primary", float(st_res["p_primary"])),
+                                ("p_anova", float(st_res["p_anova"])),
+                                ("p_kruskal", float(st_res["p_kruskal"])),
+                                ("p_kw", float(st_res["p_kruskal"])),
+                                ("anova_f", st_res["anova_f"]),
+                                ("kruskal_h", st_res["kruskal_h"]),
+                                ("eta_squared", st_res["eta_squared"]),
+                                ("epsilon_squared", st_res["epsilon_squared"]),
+                            ]:
+                                _reg(
+                                    f"{aid}.{mk}",
+                                    mv,
+                                    analysis_id=aid,
+                                    filter_stage=filter_stage,
+                                    stage_rows_eligible=len(sub_recs),
+                                    field=vcol,
+                                    metric=mk,
+                                    n=tot_valid_n,
+                                    eligible_rows=len(sub_recs),
+                                    missing_in_field=len(sub_recs) - tot_valid_n,
+                                    source_table=a_src_label,
+                                    source_sha=a_src_sha,
+                                )
+                            wf = (st_res.get("welch_anova") or {}).get("f_stat")
                             stats_rows.append(
                                 {
                                     "id": aid,
                                     "type": f"group_compare_{st_res['k_groups']}",
-                                    "target": f"{vcol}~{gcol}",
+                                    "target": f"{vcol}~{gcol_label}",
                                     "recommended": st_res["recommended_test"],
-                                    "stat": f"pooled F={st_res['anova_f']}, H={st_res['kruskal_h']}, Welch F={(st_res.get('welch_anova') or {}).get('f_stat')}",
-                                    "effect": f"eta2={st_res['eta_squared']}, eps2={st_res['epsilon_squared']}",
+                                    "stat": f"pooled F={_format_num_safe(st_res['anova_f'])}, H={_format_num_safe(st_res['kruskal_h'])}, Welch F={_format_num_safe(wf) if wf is not None else 'None'}",
+                                    "effect": f"eta2={_format_num_safe(st_res['eta_squared'])}, eps2={_format_num_safe(st_res['epsilon_squared'])}",
                                     "p_primary": st_res["p_primary"],
                                 }
                             )
                         if "group_stats" in st_res:
                             _render_group_svg(
-                                f"{vcol} by {gcol}",
+                                f"{vcol} by {gcol_label}",
                                 vcol,
                                 st_res["group_stats"],
                                 output_dir / f"chart_{aid}.svg",
+                                label_map=disp_map,
                             )
                             artifacts.append(f"chart_{aid}.svg")
                             artifacts.extend(
                                 _try_mpl_group_and_box(
-                                    f"{vcol} by {gcol}",
+                                    f"{vcol} by {gcol_label}",
                                     vcol,
                                     {k: v for k, v in grps.items() if len(v) >= 2},
                                     output_dir,
                                     f"chart_{aid}",
+                                    label_map=disp_map,
                                 )
                             )
                     # Automatic sensitivity check excluding IQR-flagged outliers
@@ -3532,9 +4268,17 @@ def cmd_run(args: argparse.Namespace) -> int:
                         for r in a_recs:
                             if _as_flag(r.get(flag)):
                                 continue
-                            gv, xv = r.get(gcol), _to_float(r.get(vcol))
-                            if not _is_missing(gv) and xv is not None:
-                                grps_no.setdefault(str(gv).strip(), []).append(xv)
+                            if any(_is_missing(r.get(gc)) for gc in gcols):
+                                continue
+                            if len(gcols) == 1:
+                                gk_no = str(r.get(gcols[0], "")).strip()
+                            else:
+                                _, gk_no = _canonical_group_identity(
+                                    {gc: str(r.get(gc, "")).strip() for gc in gcols}
+                                )
+                            xv = _to_float(r.get(vcol))
+                            if xv is not None:
+                                grps_no.setdefault(gk_no, []).append(xv)
                         sp_p = None
                         if set(grps_no) != set(grps):
                             warnings.append(f"{aid}: sensitivity subset loses an entire group")
@@ -3557,9 +4301,22 @@ def cmd_run(args: argparse.Namespace) -> int:
                             flag_column=flag,
                         )
                         if sp_p is not None:
+                            sens_n = sum(len(v) for v in grps_no.values())
                             res_a["sensitivity_without_outliers_p"] = sp_p
                             res_a["n_outliers_in_source"] = n_out_a
-                            metrics_reg[f"{aid}.sensitivity_without_outliers_p"] = float(sp_p)
+                            _reg(
+                                f"{aid}.sensitivity_without_outliers_p",
+                                float(sp_p),
+                                analysis_id=aid,
+                                filter_stage=f"sensitivity_exclude_outliers({flag})",
+                                stage_rows_eligible=sens_n,
+                                field=vcol,
+                                metric="sensitivity_without_outliers_p",
+                                n=sens_n,
+                                eligible_rows=sens_n,
+                                source_table=a_src_label,
+                                source_sha=a_src_sha,
+                            )
 
             elif kind == "correlation":
                 xcol = _resolve_col(an.get("x_col"), a_hdr, warnings, f"analysis {aid} x_col")
@@ -3620,27 +4377,28 @@ def cmd_run(args: argparse.Namespace) -> int:
                         "p_spearman": ps,
                     }
                 )
-                metrics_reg[f"{aid}.pearson_r"] = rp
-                metrics_reg[f"{aid}.spearman_rho"] = rs
-                metrics_reg[f"{aid}.n"] = len(xs)
+                miss_c = len(sub_recs) - len(xs)
+                _reg(f"{aid}.pearson_r", rp, analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=f"{xcol}~{ycol}", metric="pearson_r", n=len(xs), eligible_rows=len(sub_recs), missing_in_field=miss_c, source_table=a_src_label, source_sha=a_src_sha)
+                _reg(f"{aid}.spearman_rho", rs, analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=f"{xcol}~{ycol}", metric="spearman_rho", n=len(xs), eligible_rows=len(sub_recs), missing_in_field=miss_c, source_table=a_src_label, source_sha=a_src_sha)
+                _reg(f"{aid}.n", len(xs), analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=f"{xcol}~{ycol}", metric="n", n=len(xs), eligible_rows=len(sub_recs), missing_in_field=miss_c, unit="pairs", source_table=a_src_label, source_sha=a_src_sha)
                 if pp is not None:
-                    metrics_reg[f"{aid}.p_pearson"] = pp
+                    _reg(f"{aid}.p_pearson", pp, analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=f"{xcol}~{ycol}", metric="p_pearson", n=len(xs), eligible_rows=len(sub_recs), missing_in_field=miss_c, source_table=a_src_label, source_sha=a_src_sha)
                 if p_main is not None:
                     hyp_pvals.append((aid, p_main))
-                    metrics_reg[f"{aid}.p_primary"] = p_main
+                    _reg(f"{aid}.p_primary", p_main, analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=f"{xcol}~{ycol}", metric="p_primary", n=len(xs), eligible_rows=len(sub_recs), missing_in_field=miss_c, source_table=a_src_label, source_sha=a_src_sha)
                     stats_rows.append(
                         {
                             "id": aid,
                             "type": "correlation",
                             "target": f"{xcol} vs {ycol}",
                             "recommended": test,
-                            "stat": f"r={round(rp, 4)}, rho={round(rs, 4)}",
-                            "effect": f"r2={round(rp * rp, 4)}",
+                            "stat": f"r={_format_num_safe(rp, '.4f')}, rho={_format_num_safe(rs, '.4f')}",
+                            "effect": f"r2={_format_num_safe(rp * rp, '.4f')}",
                             "p_primary": p_main,
                         }
                     )
                 if ps is not None:
-                    metrics_reg[f"{aid}.p_spearman"] = ps
+                    _reg(f"{aid}.p_spearman", ps, analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=f"{xcol}~{ycol}", metric="p_spearman", n=len(xs), eligible_rows=len(sub_recs), missing_in_field=miss_c, source_table=a_src_label, source_sha=a_src_sha)
                 if len(xs) > 3:
                     d = 1.959963984540054 / math.sqrt(len(xs) - 3)
                     ci = (
@@ -3649,7 +4407,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                         else [rp, rp]
                     )
                     res_a["pearson_ci95"] = ci
-                    metrics_reg[f"{aid}.pearson_ci95_low"], metrics_reg[f"{aid}.pearson_ci95_high"] = ci
+                    _reg(f"{aid}.pearson_ci95_low", ci[0], analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=f"{xcol}~{ycol}", metric="pearson_ci95_low", n=len(xs), eligible_rows=len(sub_recs), missing_in_field=miss_c, source_table=a_src_label, source_sha=a_src_sha)
+                    _reg(f"{aid}.pearson_ci95_high", ci[1], analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=f"{xcol}~{ycol}", metric="pearson_ci95_high", n=len(xs), eligible_rows=len(sub_recs), missing_in_field=miss_c, source_table=a_src_label, source_sha=a_src_sha)
                 if not an.get("exclude_flagged_outliers") and any(
                     _as_flag(row.get(flag)) for row in a_recs
                 ):
@@ -3816,9 +4575,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                         "high_collinearity_pairs": collinear,
                     }
                 )
-                metrics_reg[f"{aid}.n_collinear_pairs"] = len(collinear)
+                _reg(f"{aid}.n_collinear_pairs", len(collinear), analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field="corr_matrix", metric="n_collinear_pairs", n=len(sub_recs), eligible_rows=len(sub_recs), unit="pairs", source_table=a_src_label, source_sha=a_src_sha)
                 if pair_list:
-                    metrics_reg[f"{aid}.max_abs_r"] = abs(pair_list[0]["pearson_r"])
+                    _reg(f"{aid}.max_abs_r", abs(pair_list[0]["pearson_r"]), analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=pair_list[0]["pair"], metric="max_abs_r", n=pair_list[0]["n"], eligible_rows=len(sub_recs), source_table=a_src_label, source_sha=a_src_sha)
                 with (output_dir / f"correlation-matrix_{aid}.csv").open(
                     "w", encoding="utf-8", newline=""
                 ) as fh:
@@ -3883,27 +4642,30 @@ def cmd_run(args: argparse.Namespace) -> int:
                             f"{aid}: residual variance numerically zero. No coefficient tests or intervals."
                         )
                     if "r2" in ores:
+                        unit_y = field_units.get(ycol, "")
+                        miss_o = len(sub_recs) - len(y_r)
                         for sk in ("r2", "adj_r2", "rmse", "mae", "n", "cv5_r2", "cv5_rmse", "cv5_mae"):
                             if sk in ores:
-                                metrics_reg[f"{aid}.{sk}"] = ores[sk]
+                                u_sk = unit_y if sk in ("rmse", "mae", "cv5_rmse", "cv5_mae") else ("rows" if sk == "n" else "")
+                                _reg(f"{aid}.{sk}", ores[sk], analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=ycol, metric=sk, n=len(y_r), eligible_rows=len(sub_recs), missing_in_field=miss_o, unit=u_sk, source_table=a_src_label, source_sha=a_src_sha)
                         rdiag = ores.get("residual_diag") or {}
                         if rdiag.get("durbin_watson") is not None:
-                            metrics_reg[f"{aid}.durbin_watson"] = rdiag["durbin_watson"]
+                            _reg(f"{aid}.durbin_watson", rdiag["durbin_watson"], analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=ycol, metric="durbin_watson", n=len(y_r), eligible_rows=len(sub_recs), missing_in_field=miss_o, source_table=a_src_label, source_sha=a_src_sha)
                         if rdiag.get("breusch_pagan_p") is not None:
-                            metrics_reg[f"{aid}.breusch_pagan_p"] = rdiag["breusch_pagan_p"]
+                            _reg(f"{aid}.breusch_pagan_p", rdiag["breusch_pagan_p"], analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=ycol, metric="breusch_pagan_p", n=len(y_r), eligible_rows=len(sub_recs), missing_in_field=miss_o, source_table=a_src_label, source_sha=a_src_sha)
                             if rdiag["breusch_pagan_p"] < 0.05:
                                 warnings.append(
                                     f"analysis {aid}: Breusch-Pagan heteroscedasticity detected (p={rdiag['breusch_pagan_p']:.4g})"
                                 )
                         if rdiag.get("shapiro_p") is not None:
-                            metrics_reg[f"{aid}.resid_shapiro_p"] = rdiag["shapiro_p"]
+                            _reg(f"{aid}.resid_shapiro_p", rdiag["shapiro_p"], analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=ycol, metric="resid_shapiro_p", n=len(y_r), eligible_rows=len(sub_recs), missing_in_field=miss_o, source_table=a_src_label, source_sha=a_src_sha)
                         for fn, cv in (ores.get("coefficients") or {}).items():
                             safe_f = re.sub(r"[^A-Za-z0-9_]+", "_", fn)
-                            metrics_reg[f"{aid}.coef.{safe_f}"] = cv
+                            _reg(f"{aid}.coef.{safe_f}", cv, analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=fn, metric="coef", n=len(y_r), eligible_rows=len(sub_recs), missing_in_field=miss_o, source_table=a_src_label, source_sha=a_src_sha)
                         for fn, vv in (ores.get("vif") or {}).items():
                             if vv is not None:
                                 safe_f = re.sub(r"[^A-Za-z0-9_]+", "_", fn)
-                                metrics_reg[f"{aid}.vif.{safe_f}"] = vv
+                                _reg(f"{aid}.vif.{safe_f}", vv, analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=fn, metric="vif", n=len(y_r), eligible_rows=len(sub_recs), missing_in_field=miss_o, source_table=a_src_label, source_sha=a_src_sha)
                         if ores.get("high_vif_features"):
                             warnings.append(
                                 f"analysis {aid}: severe multicollinearity (VIF >= 10) in {ores['high_vif_features']}"
@@ -3966,10 +4728,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                         res_a["status"] = "partial_warning"
                     if "p_chi2" in cres:
                         hyp_pvals.append((aid, cres["p_primary"]))
-                        metrics_reg[f"{aid}.chi2"] = cres["chi2"]
-                        metrics_reg[f"{aid}.p_chi2"] = float(cres["p_chi2"])
-                        metrics_reg[f"{aid}.p_primary"] = cres["p_primary"]
-                        metrics_reg[f"{aid}.cramers_v"] = cres["cramers_v"]
+                        miss_x = len(sub_recs) - cres["n"]
+                        for mk, mv in [
+                            ("chi2", cres["chi2"]),
+                            ("p_chi2", float(cres["p_chi2"])),
+                            ("p_primary", cres["p_primary"]),
+                            ("cramers_v", cres["cramers_v"]),
+                        ]:
+                            _reg(f"{aid}.{mk}", mv, analysis_id=aid, filter_stage=filter_stage, stage_rows_eligible=len(sub_recs), field=f"{ca}x{cb}", metric=mk, n=cres["n"], eligible_rows=len(sub_recs), missing_in_field=miss_x, source_table=a_src_label, source_sha=a_src_sha)
                         if cres.get("low_expected_warning") and cres["p_fisher"] is None:
                             warnings.append(
                                 f"analysis {aid}: chi-square min expected count {cres['min_expected_count']} < 5; consider Fisher exact test."
@@ -4013,7 +4779,22 @@ def cmd_run(args: argparse.Namespace) -> int:
             )
         if analysis.get("n") is not None:
             analysis.setdefault("n_excluded", analysis["source_rows"] - analysis["n"])
-            metrics_reg[analysis["id"] + ".n"] = analysis["n"]
+            if f"{analysis['id']}.n" not in metric_provenance:
+                _reg(
+                    analysis["id"] + ".n",
+                    analysis["n"],
+                    analysis_id=analysis["id"],
+                    filter_stage=analysis.get("filter_stage", post_clean_stage),
+                    stage_rows_eligible=analysis.get("eligible_rows", len(recs)),
+                    field=str(analysis.get("value_col") or analysis.get("y_col") or ""),
+                    metric="n",
+                    n=int(analysis["n"]),
+                    eligible_rows=analysis.get("eligible_rows", len(recs)),
+                    missing_in_field=max(0, analysis.get("eligible_rows", len(recs)) - int(analysis["n"])),
+                    source_table=str(analysis.get("source_file") or src_label),
+                )
+            else:
+                metrics_reg[analysis["id"] + ".n"] = analysis["n"]
         families[analysis["id"]] = analysis.get("family_id", "all_primary")
     holm = {}
     for family in sorted(set(families.values())):
@@ -4022,7 +4803,21 @@ def cmd_run(args: argparse.Namespace) -> int:
     for a in analyses_out:
         if a["id"] in holm:
             a["p_adj_holm"] = holm[a["id"]]
-            metrics_reg[f"{a['id']}.p_adj_holm"] = holm[a["id"]]
+            base_prov = metric_provenance.get(f"{a['id']}.p_primary") or {}
+            _reg(
+                f"{a['id']}.p_adj_holm",
+                holm[a["id"]],
+                analysis_id=a["id"],
+                filter_stage=base_prov.get("filter_stage", a.get("filter_stage", "")),
+                stage_rows_eligible=base_prov.get("stage_rows_eligible", a.get("eligible_rows", len(recs))),
+                field=base_prov.get("field", ""),
+                metric="p_adj_holm",
+                n=base_prov.get("n", len(recs)),
+                eligible_rows=base_prov.get("eligible_rows", len(recs)),
+                missing_in_field=base_prov.get("missing_in_field", 0),
+                source_table=base_prov.get("source_table", str(a.get("source_file") or src_label)),
+                source_sha=base_prov.get("source_sha256", src_sha),
+            )
     for sr in stats_rows:
         sr["p_adj_holm"] = holm.get(sr["id"], "")
         item = next(a for a in analyses_out if a["id"] == sr["id"])
@@ -4134,6 +4929,45 @@ def cmd_run(args: argparse.Namespace) -> int:
             w.writerow(row)
     artifacts.append("cleaning-ledger.csv")
 
+    with (output_dir / "exclusion-ledger.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(
+            fh,
+            fieldnames=[
+                "source_row",
+                "outcome",
+                "first_exclusion_step",
+                "first_exclusion_op",
+                "first_exclusion_reason",
+                "all_triggered_exclusion_steps",
+                "all_triggered_reasons",
+                "overlap_count",
+            ],
+        )
+        w.writeheader()
+        for row in exclusion_rows:
+            w.writerow(row)
+    artifacts.append("exclusion-ledger.csv")
+
+    with (output_dir / "stage-attrition.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(
+            fh,
+            fieldnames=[
+                "stage",
+                "op",
+                "before_n",
+                "fail_any",
+                "newly_excluded",
+                "also_failed_earlier",
+                "after_n",
+                "after_sha256",
+                "detail",
+            ],
+        )
+        w.writeheader()
+        for row in stage_attrition:
+            w.writerow(row)
+    artifacts.append("stage-attrition.csv")
+
     with (output_dir / "stats-summary.csv").open("w", encoding="utf-8", newline="") as fh:
         w = csv.DictWriter(
             fh,
@@ -4211,7 +5045,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     if discrepancies:
         warnings.append(f"SQL comparison: {len(discrepancies)} of {len(checks)} not confirmed. See metric-reconciliation.json.")
     write_json_lf(output_dir / "metrics-registry.json", metrics_reg)
-    artifacts.append("metrics-registry.json")
+    write_json_lf(output_dir / "metric-provenance.json", metric_provenance)
+    artifacts.extend(["metrics-registry.json", "metric-provenance.json"])
     chart_pngs = [output_dir / a for a in artifacts if a.endswith(".png")]
     overview_png = _render_charts_overview(chart_pngs, work_dir / "pipeline_charts_overview.png")
     if len(chart_pngs) >= 1:
@@ -4240,7 +5075,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         }
     )
 
-    # Stage 5: Single-source-of-truth {{metric_key}} & {{metric_key:.4f}} report backfill
+    # Stage 5: Order-independent full (group, metric) & per-field denominator provenance backfill + non-zero rounding guard
     tpl_text = ""
     tpl_exists = False
     if args.report_template:
@@ -4253,92 +5088,241 @@ def cmd_run(args: argparse.Namespace) -> int:
                 f"Report template file not found (`{args.report_template}`); fell back to auto-generated report"
             )
     unresolved_keys: list[str] = []
-    bindings = []
+    bindings: list[dict[str, Any]] = []
+    claim_provenance: list[dict[str, Any]] = []
+    bindings_spec = spec.get("report_bindings") or spec.get("bindings") or {}
+    if not isinstance(bindings_spec, dict):
+        bindings_spec = {}
 
-    def _track(m):
-        rendered = _sub_key(m)
-        raw = m.group(1).strip()
-        key = raw.split(":", 1)[0].strip()
-        related = max(
-            (a for a in analyses_out if key.startswith(a["id"] + ".")),
-            key=lambda a: len(a["id"]),
-            default={},
-        )
-        field = key[len(related.get("id", "")) + 1 :].rsplit(".", 1)[0]
-        fstat = related.get("summary", {}).get(field, {})
-        count = fstat.get("n", related.get("n"))
-        unit = ""
-        if key.rsplit(".", 1)[-1] in {
-            "mean",
-            "sd",
-            "median",
-            "iqr",
-            "min",
-            "max",
-            "diff_mean",
-            "rmse",
-            "mean_difference",
-        }:
-            unit = fstat.get("unit", related.get("unit", ""))
-        source = related.get("source_file") or next(
-            (q.get("file") for q in sql_audit_out if key.startswith(q["id"] + ".")), psrc.get("file", "")
-        )
-        bindings.append(
-            dict(
-                line=tpl_text.count("\n", 0, m.start()) + 1,
-                placeholder=m.group(0),
-                metric=key,
-                value=metrics_reg.get(key),
-                display=rendered,
-                source=source,
-                analysis_id=related.get("id"),
-                n=count,
-                unit=unit,
-                status="unresolved" if rendered == m.group(0) else "resolved",
-            )
-        )
-        return rendered
+    _unit_bearing_metrics = {
+        "mean",
+        "sd",
+        "median",
+        "iqr",
+        "min",
+        "max",
+        "diff_mean",
+        "rmse",
+        "mae",
+        "cv5_rmse",
+        "cv5_mae",
+        "mean_difference",
+    }
 
-    def _sub_key(m: re.Match) -> str:
-        raw_expr = m.group(1).strip()
-        if ":" in raw_expr:
-            k_part, fmt_part = raw_expr.split(":", 1)
-            k_part, fmt_part = k_part.strip(), fmt_part.strip()
-        else:
-            k_part, fmt_part = raw_expr, ""
-        if k_part in metrics_reg and metrics_reg[k_part] is not None:
-            val = metrics_reg[k_part]
-            if fmt_part and (
-                not SAFE_FMT_RE.fullmatch(fmt_part)
-                or any(int(x) > 50 for x in re.findall(r"\d+", fmt_part))
-                or isinstance(val, bool)
-                or not isinstance(val, (int, float))
-            ):
-                unresolved_keys.append(k_part)
-                return m.group(0)
+    def _lookup_part(prov: dict[str, Any], part: str) -> Any:
+        if part == "value":
+            return prov.get("value")
+        if part == "missing":
+            return prov.get("missing_in_field")
+        return prov.get(part)
+
+    def _format_checked(raw_v: Any, eff_fmt: str, is_p: bool) -> tuple[bool, str, str]:
+        if eff_fmt:
             if (
-                fmt_part
-                and SAFE_FMT_RE.match(fmt_part)
-                and isinstance(val, (int, float))
-                and not isinstance(val, bool)
+                not SAFE_FMT_RE.fullmatch(eff_fmt)
+                or any(int(x) > 50 for x in re.findall(r"\d+", eff_fmt))
+                or isinstance(raw_v, bool)
+                or not isinstance(raw_v, (int, float))
             ):
-                try:
-                    shown = format(val, fmt_part)
-                    if val and re.fullmatch(r"[-+]?0+(?:\.0*)?", shown):
-                        return f"{val:.6g}"
-                    if val == 0 and ".p_" in k_part:
-                        return "<1e-15"
-                    return shown
-                except (ValueError, TypeError):
-                    unresolved_keys.append(k_part)
-                    return m.group(0)
-            if val == 0 and ".p_" in k_part:
-                return "<1e-15"
-            return str(val)
-        unresolved_keys.append(k_part)
-        return m.group(0)
+                return False, "", f"invalid format spec {eff_fmt!r}"
+            return True, _format_num_safe(raw_v, eff_fmt, is_pvalue=is_p), ""
+        if is_p and raw_v == 0:
+            return True, "<1e-15", ""
+        return True, str(raw_v), ""
 
-    rendered_narrative = re.sub(r"\{\{([^{}]+)\}\}", _track, tpl_text) if tpl_text else ""
+    def _resolve_binding_expr(
+        k_part: str, fmt_part: str
+    ) -> tuple[bool, str, str, Any, str, dict[str, Any], str]:
+        """Returns (ok, resolved_key, part, raw_val, display_str, prov_dict, reason)."""
+        # 1. Declarative report_bindings entry
+        if k_part in bindings_spec and isinstance(bindings_spec[k_part], dict):
+            bs = bindings_spec[k_part]
+            part = str(bs.get("part") or "value").strip()
+            eff_fmt = fmt_part
+            if not eff_fmt:
+                if "places" in bs and isinstance(bs["places"], int) and 0 <= bs["places"] <= 12:
+                    eff_fmt = f".{bs['places']}f"
+                elif bs.get("fmt"):
+                    eff_fmt = str(bs["fmt"])
+            r_key = str(bs.get("metric_key") or "").strip()
+            if not r_key:
+                aid_b = str(bs.get("analysis_id") or "").strip()
+                fld_b = str(bs.get("field") or "").strip()
+                met_b = str(bs.get("metric") or "mean").strip()
+                grp_b = bs.get("group")
+                if isinstance(grp_b, dict):
+                    _, gcanon_b = _canonical_group_identity(grp_b)
+                elif isinstance(grp_b, str):
+                    gcanon_b = _parse_group_expr(grp_b)
+                else:
+                    gcanon_b = ""
+                if gcanon_b:
+                    r_key = (
+                        full_group_index.get((aid_b, gcanon_b, fld_b, met_b), "")
+                        or full_group_index.get((aid_b, gcanon_b, "", met_b), "")
+                    )
+                elif aid_b and fld_b and f"{aid_b}.{fld_b}.{met_b}" in metrics_reg:
+                    r_key = f"{aid_b}.{fld_b}.{met_b}"
+                elif aid_b and f"{aid_b}.{met_b}" in metrics_reg:
+                    r_key = f"{aid_b}.{met_b}"
+            if r_key and r_key in metric_provenance:
+                prov = metric_provenance[r_key]
+                raw_v = _lookup_part(prov, part)
+                if raw_v is None:
+                    return False, r_key, part, "", "", prov, f"part {part!r} unavailable"
+                is_p = (part == "value") and (
+                    ".p_" in r_key or str(prov.get("metric", "")).startswith("p_")
+                )
+                fmt_ok, disp, f_err = _format_checked(raw_v, eff_fmt, is_p)
+                if not fmt_ok:
+                    return False, r_key, part, raw_v, "", prov, f_err
+                return True, r_key, part, raw_v, disp, prov, ""
+            return False, r_key or k_part, part, "", "", {}, "binding target not found"
+
+        # 2. Inline order-independent full (group, metric) syntax: AID[k1=v1,k2=v2].field.metric[.part]
+        m_grp = re.fullmatch(r"([A-Za-z0-9_]+)\[([^\]]+)\]\.(.+)", k_part)
+        if m_grp:
+            aid_i, g_raw, tail = m_grp.groups()
+            gcanon_i = _parse_group_expr(g_raw)
+            prov_parts = {
+                "n",
+                "eligible_rows",
+                "missing",
+                "missing_in_field",
+                "unit",
+                "filter_stage",
+                "source_table",
+            }
+            r_key = full_group_index.get((aid_i, gcanon_i, "", tail), "")
+            part = "value"
+            if not r_key and "." in tail:
+                head, last = tail.rsplit(".", 1)
+                if (aid_i, gcanon_i, head, last) in full_group_index:
+                    r_key = full_group_index[(aid_i, gcanon_i, head, last)]
+                elif last in prov_parts:
+                    cand = (
+                        full_group_index.get((aid_i, gcanon_i, "", head), "")
+                        or full_group_index.get((aid_i, gcanon_i, head, "mean"), "")
+                        or full_group_index.get((aid_i, gcanon_i, head, "n"), "")
+                    )
+                    if cand:
+                        r_key = cand
+                        part = last
+            if r_key and r_key in metric_provenance:
+                prov = metric_provenance[r_key]
+                raw_v = _lookup_part(prov, part)
+                if raw_v is None:
+                    return False, r_key, part, "", "", prov, f"part {part!r} unavailable"
+                is_p = (part == "value") and (
+                    ".p_" in r_key or str(prov.get("metric", "")).startswith("p_")
+                )
+                fmt_ok, disp, f_err = _format_checked(raw_v, fmt_part, is_p)
+                if not fmt_ok:
+                    return False, r_key, part, raw_v, "", prov, f_err
+                return True, r_key, part, raw_v, disp, prov, ""
+            return False, k_part, "value", "", "", {}, "group+metric identity not found"
+
+        # 3. Direct flat metric key or provenance-part suffix (e.g., key.__n, key.__unit, key.__filter_stage)
+        part = "value"
+        base_k = k_part
+        if ".__" in k_part:
+            base_k, part = k_part.rsplit(".__", 1)
+        if base_k in metrics_reg and metrics_reg[base_k] is not None:
+            prov = metric_provenance.get(base_k) or {
+                "metric_key": base_k,
+                "analysis_id": "",
+                "value": metrics_reg[base_k],
+                "source_table": src_label,
+                "filter_stage": "",
+                "n": "",
+                "eligible_rows": "",
+                "missing_in_field": "",
+                "unit": "",
+                "field": "",
+                "metric": base_k.rsplit(".", 1)[-1],
+                "group_identity": {},
+            }
+            raw_v = metrics_reg[base_k] if part == "value" else _lookup_part(prov, part)
+            if raw_v is None:
+                return False, base_k, part, "", "", prov, f"part {part!r} unavailable"
+            is_p = (part == "value") and (".p_" in base_k)
+            fmt_ok, disp, f_err = _format_checked(raw_v, fmt_part, is_p)
+            if not fmt_ok:
+                return False, base_k, part, raw_v, "", prov, f_err
+            return True, base_k, part, raw_v, disp, prov, ""
+
+        return False, k_part, "value", "", "", {}, "metric key not in registry"
+
+    rendered_narrative = ""
+    if tpl_text:
+        chunks: list[str] = []
+        cursor = 0
+        out_pos = 0
+        for m in re.finditer(r"\{\{([^{}]+)\}\}", tpl_text):
+            pre = tpl_text[cursor : m.start()]
+            chunks.append(pre)
+            out_pos += len(pre)
+            raw_expr = m.group(1).strip()
+            split_idx = raw_expr.rfind(":")
+            bracket_end = raw_expr.rfind("]")
+            if split_idx != -1 and split_idx > bracket_end:
+                k_part, fmt_part = raw_expr[:split_idx].strip(), raw_expr[split_idx + 1 :].strip()
+            else:
+                k_part, fmt_part = raw_expr, ""
+            ok, r_key, part, raw_v, disp, prov, reason = _resolve_binding_expr(k_part, fmt_part)
+            if not ok:
+                unresolved_keys.append(k_part)
+                disp = m.group(0)
+            met_name = str(prov.get("metric") or r_key.rsplit(".", 1)[-1])
+            rb_unit = (
+                prov.get("unit", "")
+                if (part == "value" and met_name in _unit_bearing_metrics)
+                else ""
+            )
+            bindings.append(
+                dict(
+                    line=tpl_text.count("\n", 0, m.start()) + 1,
+                    placeholder=m.group(0),
+                    metric=r_key,
+                    value=raw_v if ok else metrics_reg.get(k_part),
+                    display=disp,
+                    source=prov.get("source_table") or psrc.get("file", ""),
+                    analysis_id=prov.get("analysis_id") or None,
+                    n=prov.get("n") if prov.get("n") != "" else None,
+                    unit=rb_unit,
+                    status="resolved" if ok else "unresolved",
+                )
+            )
+            claim_provenance.append(
+                {
+                    "occurrence": len(claim_provenance) + 1,
+                    "placeholder": raw_expr,
+                    "metric_key": r_key,
+                    "group_identity": json.dumps(
+                        prov.get("group_identity") or {}, ensure_ascii=False, sort_keys=True
+                    ),
+                    "field": prov.get("field", ""),
+                    "part": part,
+                    "raw_value": "" if raw_v == "" else str(raw_v),
+                    "rendered_value": disp,
+                    "source_table": prov.get("source_table", src_label),
+                    "filter_stage": prov.get("filter_stage", ""),
+                    "n": prov.get("n", ""),
+                    "eligible_rows": prov.get("eligible_rows", ""),
+                    "missing_in_field": prov.get("missing_in_field", ""),
+                    "unit": prov.get("unit", ""),
+                    "start_char": out_pos,
+                    "end_char": out_pos + len(disp),
+                    "status": "bound" if ok else "unresolved",
+                    "reason": reason,
+                }
+            )
+            chunks.append(disp)
+            out_pos += len(disp)
+            cursor = m.end()
+        chunks.append(tpl_text[cursor:])
+        rendered_narrative = "".join(chunks)
+
     _export_rows(
         output_dir / "report-bindings.csv",
         [
@@ -4361,12 +5345,19 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     rep = [
         f"# Multistep Scientific Data Analysis Report — `{spec.get('case_id', 'UNKNOWN')}`",
-        f"- **Rows**: raw=`{n_raw}` -> clean=`{len(recs)}` (removed=`{n_raw - len(recs)}`, IQR flagged=`{metrics_reg['n_outliers_flagged']}`) | **Source SHA-256**: `{src_sha[:16]}`",
+        f"- **Rows**: raw=`{n_raw}` -> clean=`{len(recs)}` (removed=`{n_raw - len(recs)}`, multi-cause excluded=`{exclusion_summary['multi_cause_excluded_rows']}`, IQR flagged=`{metrics_reg['n_outliers_flagged']}`) | **Trajectory**: `{stage_traj}` | **Source SHA-256**: `{src_sha[:16]}`",
         "\n## Cleaning & Transform Ledger\n| Step | Operation | Status | Rows Before | Rows After | Affected | Detail |\n|---:|---|---|---:|---:|---:|---|",
     ]
     for row in ledger:
         rep.append(
             f"| {row['step']} | `{row['op']}` | `{row.get('status', 'ok')}` | {row['rows_before']} | {row['rows_after']} | {row['rows_affected']} | {row['detail']} |"
+        )
+    rep.append(
+        "\n## Step-Level Exclusion & Attrition Summary\n| Stage | Operation | Before | Fail Any | Newly Excluded | Also Failed Earlier | After | Detail |\n|---:|---|---:|---:|---:|---:|---:|---|"
+    )
+    for row in stage_attrition:
+        rep.append(
+            f"| {row['stage']} | `{row['op']}` | {row['before_n']} | {row['fail_any']} | {row['newly_excluded']} | {row['also_failed_earlier']} | {row['after_n']} | {row['detail']} |"
         )
     if source_parity:
         rep.append(
@@ -4408,8 +5399,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             "\n## Statistical Summary (Holm-Bonferroni Adjusted)\n| ID | Type | Target | Recommended | Statistic | Effect Size | p_primary | p_adj_holm |\n|---|---|---|---|---|---|---:|---:|"
         )
         for sr in stats_rows:
-            pp_s = _fmt_p(sr["p_primary"], ".4g", na="")
-            pa_s = _fmt_p(sr["p_adj_holm"], ".4g", na="")
+            pp_s = _fmt_num(sr["p_primary"], ".4g", na="")
+            pa_s = _fmt_num(sr["p_adj_holm"], ".4g", na="")
             rep.append(
                 f"| `{sr['id']}` | `{sr['type']}` | `{sr['target']}` | `{sr['recommended']}` | {sr['stat']} | {sr['effect']} | `{pp_s}` | `{pa_s}` |"
             )
@@ -4418,6 +5409,18 @@ def cmd_run(args: argparse.Namespace) -> int:
             rep.append(
                 f"- {a['id']} unavailable ({a['error']}). Eligible counts {a.get('group_counts', 'see result.json')}."
             )
+        if a.get("type") == "group_compare" and a.get("group_stats"):
+            glm = a.get("group_label_map") or {}
+            rep.append(
+                f"\n### Group Summary ({a['id']}, stage=`{a.get('filter_stage', '')}`)\n| Group | Display Label | Valid n | Eligible Rows | Mean | SD | Median | Unit |\n|---|---|---:|---:|---:|---:|---:|---|"
+            )
+            for gk, gs in a["group_stats"].items():
+                dl = (glm.get(gk) or {}).get("display_label", gk)
+                rep.append(
+                    f"| `{gk}` | {dl} | {gs['n']} | {gs.get('eligible_rows', gs['n'])} | "
+                    f"{_format_num_safe(gs['mean'], '.4f')} | {_format_num_safe(gs.get('sd'), '.4f')} | "
+                    f"{_format_num_safe(gs['median'], '.4f')} | {gs.get('unit', '')} |"
+                )
         if (
             a.get("type") == "group_compare"
             and len(a.get("groups") or []) == 2
@@ -4431,7 +5434,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             )
         if a.get("type") == "chi_square" and a.get("p_fisher") is not None:
             rep.append(
-                f"- {a['id']} Fisher table rows {a['row_levels']}, columns {a['col_levels']}. The auxiliary Pearson test gives p={_fmt_p(a['p_chi2'], '.5g')}."
+                f"- {a['id']} Fisher table rows {a['row_levels']}, columns {a['col_levels']}. The auxiliary Pearson test gives p={_fmt_num(a['p_chi2'], '.5g')}."
             )
         if a.get("pairwise_posthoc"):
             rep.append(
@@ -4439,7 +5442,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             )
             for pw in a["pairwise_posthoc"]:
                 rep.append(
-                    f"| {pw['pair']} | {_fmt_num(pw['diff_mean'], '.5g')} | {_fmt_num(pw['cohens_d'], '.4g')} | {_fmt_p(pw['p_welch'], '.4g')} | {_fmt_p(pw['p_welch_holm'], '.4g')} | {_fmt_p(pw['p_mwu_holm'], '.4g')} |"
+                    f"| {pw['pair']} | {_fmt_num(pw['diff_mean'], '.5g')} | {_fmt_num(pw['cohens_d'], '.4g')} | {_fmt_num(pw['p_welch'], '.4g')} | {_fmt_num(pw['p_welch_holm'], '.4g')} | {_fmt_num(pw['p_mwu_holm'], '.4g')} |"
                 )
         if a.get("coef_table"):
             rdiag = a.get("residual_diag") or {}
@@ -4448,8 +5451,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 f"- Model fit: `R^2={_fmt_num(a.get('r2'), '.4f')}`, `adj_R^2={_fmt_num(a.get('adj_r2'), '.4f')}`, "
                 f"`RMSE={_fmt_num(a.get('rmse'), '.4g')}`, `CV5_R^2={_fmt_num(a.get('cv5_r2'), '.4f')}`, "
                 f"`Durbin-Watson={_fmt_num(rdiag.get('durbin_watson'), '.4f')}`, "
-                f"`Breusch-Pagan p={_fmt_p(rdiag.get('breusch_pagan_p'), '.4g')}`, "
-                f"`Resid Shapiro p={_fmt_p(rdiag.get('shapiro_p'), '.4g')}`"
+                f"`Breusch-Pagan p={_fmt_num(rdiag.get('breusch_pagan_p'), '.4g')}`, "
+                f"`Resid Shapiro p={_fmt_num(rdiag.get('shapiro_p'), '.4g')}`"
             )
             rep.append(
                 "| Feature | Coef | SE | t | p | Std Beta | VIF |\n|---|---:|---:|---:|---:|---:|---:|"
@@ -4458,7 +5461,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 vv = (a.get("vif") or {}).get(fn, "")
                 rep.append(
                     f"| `{fn}` | {_fmt_num(ct.get('coef'), '.6g')} | {_fmt_num(ct.get('se'), '.5g')} | "
-                    f"{_fmt_num(ct.get('t'), '.5g')} | {_fmt_p(ct.get('p'), '.4g')} | "
+                    f"{_fmt_num(ct.get('t'), '.5g')} | {_fmt_num(ct.get('p'), '.4g')} | "
                     f"{_fmt_num(ct.get('std_beta'), '.5g', na='')} | {vv} |"
                 )
     if sens_rows:
@@ -4467,7 +5470,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         for srow in sens_rows:
             rep.append(
-                f"| `{srow['id']}` | `{srow['type']}` | `{_fmt_p(float(srow['p_full']), '.4g')}` | `{_fmt_p(float(srow['p_without_outliers']), '.4g')}` | {srow['n_outliers_flagged']} | `{srow['robust_alpha05']}` |"
+                f"| `{srow['id']}` | `{srow['type']}` | `{_fmt_num(float(srow['p_full']), '.4g')}` | `{_fmt_num(float(srow['p_without_outliers']), '.4g')}` | {srow['n_outliers_flagged']} | `{srow['robust_alpha05']}` |"
             )
     rep.append(
         "\n## Analysis samples\n| ID | Table | Eligible / source rows | Outcome unit | Status |\n|---|---|---:|---|---|"
@@ -4483,14 +5486,50 @@ def cmd_run(args: argparse.Namespace) -> int:
         rep.append(
             "Inspect these pairs before fitting a model with both variables. Pairwise association alone does not establish a design rank deficiency."
         )
+    narr_header = "\n## Narrative Findings (Single-Source Backfilled)\n\n"
     if rendered_narrative:
-        rep.append("\n## Narrative Findings (Single-Source Backfilled)\n\n" + rendered_narrative)
+        prefix_text = "\n".join(rep) + "\n" + narr_header
+        narr_offset = len(prefix_text)
+        for cp in claim_provenance:
+            cp["start_char"] += narr_offset
+            cp["end_char"] += narr_offset
+        rep.append(narr_header + rendered_narrative)
     if warnings:
         rep.append("\n## Audit Warnings")
         for wm in warnings:
             rep.append(f"- {wm}")
-    write_text_lf(output_dir / "analysis-report.md", "\n".join(rep))
+    report_full = "\n".join(rep)
+    write_text_lf(output_dir / "analysis-report.md", report_full)
     artifacts.append("analysis-report.md")
+
+    with (output_dir / "claim-provenance.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(
+            fh,
+            fieldnames=[
+                "occurrence",
+                "placeholder",
+                "metric_key",
+                "group_identity",
+                "field",
+                "part",
+                "raw_value",
+                "rendered_value",
+                "source_table",
+                "filter_stage",
+                "n",
+                "eligible_rows",
+                "missing_in_field",
+                "unit",
+                "start_char",
+                "end_char",
+                "status",
+                "reason",
+            ],
+        )
+        w.writeheader()
+        for cp in claim_provenance:
+            w.writerow(cp)
+    artifacts.append("claim-provenance.csv")
 
     if tpl_exists:
         write_text_lf(output_dir / "report-template.snapshot.md", tpl_text)
@@ -4539,12 +5578,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         name
         for name in (
             "metrics-registry.json",
+            "metric-provenance.json",
             "cleaned_data.csv",
             "analysis-report.md",
             "data-dictionary.csv",
             "descriptive-summary.csv",
             "row-lineage.csv",
+            "exclusion-ledger.csv",
+            "stage-attrition.csv",
             "report-bindings.csv",
+            "claim-provenance.csv",
             "analysis-samples.csv",
             "cleaning-ledger.csv",
             "join-audit.json",
@@ -4599,6 +5642,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         "final-report.md": "analysis-report.md",
         "summary-report.md": "analysis-report.md",
         "cleaning_ledger.csv": "cleaning-ledger.csv",
+        "exclusion_ledger.csv": "exclusion-ledger.csv",
+        "stage_attrition.csv": "stage-attrition.csv",
+        "claim_provenance.csv": "claim-provenance.csv",
+        "metric_provenance.json": "metric-provenance.json",
         "metrics_registry.json": "metrics-registry.json",
         "sql_audit.json": "sql-audit.json",
         "stage_checkpoints.json": "stage-checkpoints.json",
@@ -4639,6 +5686,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         "stage-checkpoints.json",
         "cleaned_data.csv",
         "cleaning-ledger.csv",
+        "exclusion-ledger.csv",
+        "stage-attrition.csv",
+        "claim-provenance.csv",
+        "metric-provenance.json",
         "data-dictionary.csv",
         "stats-summary.csv",
         "sensitivity-summary.csv",
@@ -4703,6 +5754,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     hard_review = bool(
         not recs
         or not hdr
+        or not replay_ok
         or clean_warns
         or file_warnings
         or unresolved_keys
@@ -4725,6 +5777,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "name": "single_source_backfill_and_verification",
             "status": "warn" if (unresolved_keys or file_warnings or discrepancies) else "ok",
             "unconfirmed_sql_metrics": len(discrepancies),
+            "bound_claims": sum(1 for c in claim_provenance if c["status"] == "bound"),
             "unresolved_backfill_keys": len(unresolved_keys),
         }
     )
@@ -4748,8 +5801,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         "hypothesis_tests_holm_adjusted": len(holm),
         "sql_queries_run": len(sql_audit_out),
         "stages_completed": len(stage_checkpoints),
+        "bound_claims": sum(1 for c in claim_provenance if c["status"] == "bound"),
         "unresolved_backfill_keys": len(unresolved_keys),
         "warnings_count": len(warnings),
+        "deterministic_replay_match": replay_ok,
     }
     unc_obj = spec.get("uncertainties") or {
         "source_gap": [],
@@ -4763,18 +5818,27 @@ def cmd_run(args: argparse.Namespace) -> int:
         "case_id": spec.get("case_id", "UNKNOWN"),
         "status": final_status,
         "result": {
+            "engine_version": ENGINE_VERSION,
             "source_sha256": src_sha,
             "source_parity": source_parity,
             "stage_checkpoints": stage_checkpoints,
             "cleaning_ledger": ledger,
+            "exclusion_summary": exclusion_summary,
             "sql_audit": sql_audit_out,
             "analyses": analyses_out,
             "metrics_registry": metrics_reg,
+            "metric_provenance": metric_provenance,
+            "claim_provenance": claim_provenance,
             "metric_checks": checks,
-            "metrics_reconciled": not (blocked_joins or discrepancies or unresolved_keys or
-                any(q.get("status") != "ok" for q in sql_audit_out) or
-                any(not row.get("row_count_match") for row in source_parity)),
-            "answer_markdown": rendered_narrative or "\n".join(rep),
+            "metrics_reconciled": not (
+                not replay_ok
+                or blocked_joins
+                or discrepancies
+                or unresolved_keys
+                or any(q.get("status") != "ok" for q in sql_audit_out)
+                or any(not row.get("row_count_match") for row in source_parity)
+            ),
+            "answer_markdown": rendered_narrative or report_full,
             "quality_scorecard": scorecard,
             "artifacts": artifacts,
         },
@@ -4807,10 +5871,12 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     val_obj = {
         "engine_version": ENGINE_VERSION,
+        "passed": not errors and not hard_review,
         "valid": not errors and not hard_review,
         "findings": findings,
         "status": final_status,
         "scorecard": scorecard,
+        "exclusion_replay_check": exclusion_summary["replay_check"],
         "contract_check": c_val,
         "warnings": warnings,
         "errors": errors,
@@ -4839,7 +5905,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Trace scientific analyses from raw records to reports (v4.1.1)."
+        description="Trace scientific analyses from raw records to reports (v5.0.0)."
     )
     sub = p.add_subparsers(dest="cmd", required=True)
     pi = sub.add_parser(

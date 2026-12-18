@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native academic slides. Specialist module: adapter, v4.1.1."""
+"""Native academic slides. Specialist module: adapter, v5.0.0."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ import native_deck as native
 import evidence
 import adapter as specialist
 
-ENGINE_VERSION = "4.1.1"
+ENGINE_VERSION = "5.0.0"
 DEFAULT_PPTX_NAME = "academic-presentation.pptx"
 
 
@@ -401,7 +401,7 @@ def audit_deck(path, spec, inp, preview):
     return audit
 
 
-def add_page(prs, sl_spec, idx, spec, input_dir):
+def add_page(prs, sl_spec, idx, spec, input_dir, edge_probe=None):
     try:
         from pptx.util import Pt
     except ImportError as exc:
@@ -411,17 +411,21 @@ def add_page(prs, sl_spec, idx, spec, input_dir):
         ) from exc
     layout, lay_idx = native.select_layout(prs, sl_spec, idx)
     sl = prs.slides.add_slide(layout)
-    band = specialist._text_bands(prs, sl)
-    if spec.get("template_rel"):
+    band = (0, prs.slide_height)
+    if spec.get("template_rel") and hasattr(specialist, "fit_inherited_slots"):
+        band = specialist._text_bands(prs, sl, edge_probe=edge_probe)
         tpl_targets = {p.placeholder_format.idx: p for p in sl.placeholders if specialist.role(p) not in (13, 15, 16)}
         specialist.fit_inherited_slots(prs, tpl_targets, band)
-    title_box, (_, start, _, span) = specialist.auto_regions(prs, band, sl.shapes.title)
     if sl.shapes.title and sl.shapes.title.has_text_frame:
         sl.shapes.title.text_frame.text = str(sl_spec.get("title", "")).strip()
 
     bullets = [str(b).strip() for b in sl_spec.get("bullets", []) if str(b).strip()]
+    W, H = prs.slide_width, prs.slide_height
+    band_top, band_bottom = band
     if not sl.shapes.title and sl_spec.get("title"):
-        heading = sl.shapes.add_textbox(*native.box(prs, title_box))
+        t_top = max(int(0.04 * H), band_top)
+        t_h = min(int(0.14 * H), max(int(0.08 * H), band_bottom - t_top - int(0.02 * H)))
+        heading = sl.shapes.add_textbox(int(0.055 * W), t_top, int(0.89 * W), t_h)
         heading.text_frame.text = str(sl_spec["title"])
         heading.text_frame.paragraphs[0].font.size = Pt(25)
     if sl_spec.get("body_idx") is not None:
@@ -447,16 +451,16 @@ def add_page(prs, sl_spec, idx, spec, input_dir):
     if not placed_body and bullets and sl_spec.get("body_idx") is not None:
         raise ValueError("selected body placeholder incompatible")
     if not placed_body and bullets:
-        body = tb = sl.shapes.add_textbox(*native.box(prs, sl_spec.get("body_box", [.06, start, .87, span])))
+        b_top = max(int(0.24 * H), band_top)
+        b_bot = min(int(0.88 * H), band_bottom)
+        b_h = b_bot - b_top if b_bot - b_top >= int(0.20 * H) else int(0.64 * H)
+        body = tb = sl.shapes.add_textbox(int(0.06 * W), b_top, int(0.87 * W), b_h)
         tf = tb.text_frame
         tf.word_wrap = True
         for bi, btxt in enumerate(bullets):
             p = tf.paragraphs[0] if bi == 0 else tf.add_paragraph()
             native.write_bullet_paragraph(p, f"• {btxt}", font_pt=17)
 
-    if start > .23 or start + span < .89:
-        left = .445 if bullets else .06
-        sl_spec = {"body_box": [.055, start, .36, span], "media_box": [left, start, .94-left, span], **sl_spec}
     native.render_content(
         prs, sl, input_dir, spec, sl_spec, body if (placed_body or bullets) else None, bool(bullets)
     )
@@ -484,6 +488,7 @@ def _build_pptx_deck(
     pptx_path: pathlib.Path,
     spec: dict[str, Any],
     input_dir: pathlib.Path,
+    edge_probe: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[str]]:
     """Preserve the selected template or original slide package."""
     mode = str(spec.get("mode", "from_template")).strip().lower()
@@ -526,9 +531,9 @@ def _build_pptx_deck(
             prs.part.drop_rel(rid)
             del prs.slides._sldIdLst[0]
     if mode == "edit_existing" or spec.get("starting_deck_rel"):
-        diffs = specialist.build(prs, spec, input_dir, add_page)
+        diffs = specialist.build(prs, spec, input_dir, add_page, edge_probe=edge_probe)
     else:
-        diffs = [add_page(prs, it, i, spec, input_dir) for i, it in enumerate(slides_spec, 1)]
+        diffs = [add_page(prs, it, i, spec, input_dir, edge_probe=edge_probe) for i, it in enumerate(slides_spec, 1)]
     pptx_path.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(pptx_path))
     return "python_pptx", diffs, notes
@@ -1364,6 +1369,30 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     if errors:
         return failure(errors)
+    import geometry
+
+    # Probe real rendered template header/footer word bounds when LibreOffice + PyMuPDF are available,
+    # falling back cleanly to XML geometry when preview is skipped or renderer/PyMuPDF is unavailable.
+    skip_preview = bool(getattr(args, "no_preview", False))
+    if spec.get("template_rel"):
+        tpl_path = input_dir / spec["template_rel"]
+        if not skip_preview and try_import_pymupdf() is not None and _find_soffice() is not None:
+            layout_pairs = specialist.target_layout_pairs(tpl_path, spec, input_dir)
+            edge_probe = geometry.probe_template_edge_bands(
+                tpl_path, layout_pairs, _try_render_previews, work_dir=work_dir
+            )
+            if not edge_probe.get("available") and edge_probe.get("reason"):
+                warnings.append(f"edge_band_probe xml fallback: {edge_probe['reason']}")
+        else:
+            fb_reason = (
+                "preview_skipped_by_flag"
+                if skip_preview
+                else ("pymupdf_unavailable" if try_import_pymupdf() is None else "renderer_unavailable")
+            )
+            edge_probe = geometry.xml_fallback_edge_probe(tpl_path, reason=fb_reason)
+    else:
+        edge_probe = geometry.xml_fallback_edge_probe(reason="no_template_rel")
+
     # Build PPTX (auto-aligning filename from output_contract, task.md, or default)
     task_md_build = (
         (input_dir / "task.md").read_text(encoding="utf-8", errors="replace")
@@ -1374,7 +1403,9 @@ def cmd_build(args: argparse.Namespace) -> int:
     pptx_name = bound_name(case_obj, ".pptx", pptx_name)
     pptx_path = output_dir / pptx_name
     try:
-        backend_used, diffs, build_notes = _build_pptx_deck(pptx_path, spec, input_dir)
+        backend_used, diffs, build_notes = _build_pptx_deck(
+            pptx_path, spec, input_dir, edge_probe=edge_probe
+        )
     except Exception as exc:
         return failure([str(exc)])
     if len(diffs) != len(slides_spec):
@@ -1387,34 +1418,63 @@ def cmd_build(args: argparse.Namespace) -> int:
         return failure(pptx_errs)
 
     preview_info = _try_render_previews(
-        pptx_path, output_dir, skip=(bool(errors) or bool(getattr(args, "no_preview", False)))
+        pptx_path, output_dir, skip=(bool(errors) or skip_preview)
     )
 
-    text_readback, initial_missing, refit = {}, [], []
-    if migrating and preview_info.get("pdf_file"):
+    text_readback: dict[str, Any] = {}
+    initial_missing: list[dict[str, Any]] = []
+    refit: list[dict[str, Any]] = []
+    micro_refit_report: dict[str, Any] = {
+        "available": False,
+        "state": "skipped_no_pdf",
+        "passes_attempted": 0,
+        "proposed_edits": [],
+        "accepted_edits": [],
+        "reverted": False,
+        "reason": "",
+        "advisories": [],
+    }
+    if preview_info.get("pdf_file"):
         try:
-            import geometry
-            text_readback = geometry.text_proof(pptx_path,preview_info)
-            initial_missing = list(text_readback["missing"])
-            if initial_missing:
-                import tempfile
-                with tempfile.TemporaryDirectory(dir=work_dir) as folder:
-                    trial = pathlib.Path(folder) / pptx_name
-                    shutil.copyfile(pptx_path,trial)
-                    edits = geometry.refit(trial,initial_missing)
-                    if edits:
-                        after = _try_render_previews(trial,trial.parent)
-                        observed = geometry.text_proof(trial,after)
-                        def gaps(obj):
-                            return {(t["page"],t["shape_id"],t["text_start"]) for t in obj.get("missing",[])}
-                        if observed.get("checked") and gaps(observed)<gaps(text_readback) and len(after.get("png_previews",[]))==actual_slides:
-                            refit,preview_info,text_readback=edits,after,observed
-                            for name in (pptx_name,after["pdf_file"],*after["png_previews"]):
-                                shutil.copyfile(trial.parent/name,output_dir/name)
-            if text_readback.get("missing"):
+            text_readback = geometry.text_proof(pptx_path, preview_info)
+            initial_missing = list(text_readback.get("missing", []))
+            micro_refit_report, preview_info = geometry.single_pass_micro_refit(
+                pptx_path,
+                output_dir,
+                preview_info,
+                spec,
+                diffs,
+                work_dir,
+                _try_render_previews,
+                edge_probe=edge_probe,
+                text_readback_gaps=initial_missing,
+            )
+            for adv in micro_refit_report.get("advisories", []):
+                warnings.append(adv)
+            if micro_refit_report.get("state") == "accepted":
+                refit = list(micro_refit_report.get("accepted_edits", []))
+                text_readback = geometry.text_proof(pptx_path, preview_info)
+            if migrating and text_readback.get("missing"):
                 flag("Inspect remaining PDF omissions in template-adaptation-audit.json")
         except Exception as exc:
-            flag(f"Template text inspection unavailable: {exc}")
+            warnings.append(f"Template text inspection/refit unavailable: {exc}")
+
+    edge_verification: dict[str, Any] = {
+        "available": False,
+        "state": "skipped",
+        "total_expected": 0,
+        "preserved_count": 0,
+        "missing_count": 0,
+        "all_preserved": True,
+        "items": [],
+        "advisories": [],
+    }
+    if edge_probe.get("available") and preview_info.get("pdf_file"):
+        edge_verification = geometry.verify_edge_lines_in_pdf(
+            pptx_path, output_dir / preview_info["pdf_file"], edge_probe
+        )
+        for adv in edge_verification.get("advisories", []):
+            warnings.append(adv)
     if isinstance(target_n, int) and target_n > 0 and target_n != actual_slides:
         flag(f"actual_slide_count={actual_slides}, expected={target_n}")
     if not preview_info.get("pdf_rendered") and not getattr(args, "no_preview", False):
@@ -1533,6 +1593,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         warnings.append(f"pdf_geometry:{gw}")
     if quality.get("pdf_text_check") == "unavailable":
         warnings.append("Inspect PDF text visually. Install PyMuPDF for text matching.")
+    quality["edge_band_probe"] = edge_probe
+    quality["edge_text_verification"] = edge_verification
+    quality["micro_refit"] = micro_refit_report
     write_json_lf(output_dir / "page-audit.json", quality)
     # Export slide-plan-table.csv
     cbuf = io.StringIO()
@@ -1697,6 +1760,9 @@ def cmd_build(args: argparse.Namespace) -> int:
             "target_emu": [width, height],
             "template_xml_checked": quality["template_parts"],
             "template_xml_changed": quality["template_parts_changed"],
+            "edge_band_probe": edge_probe,
+            "edge_text_verification": edge_verification,
+            "micro_refit": micro_refit_report,
             "pdf_geometry_summary": quality.get("pdf_geometry_summary", {"available": False, "pages_audited": 0}),
             "pages": [
                 dict(
@@ -1762,6 +1828,9 @@ def cmd_build(args: argparse.Namespace) -> int:
             "pdf_rendered": bool(preview_info.get("pdf_rendered")),
             "png_count": len(preview_info.get("png_previews", [])),
             "contact_sheet": "deck_contact_sheet.png" if (output_dir / "deck_contact_sheet.png").is_file() else None,
+            "edge_band_probe_state": edge_probe.get("state", "xml_fallback"),
+            "edge_text_all_preserved": edge_verification.get("all_preserved", True),
+            "micro_refit_state": micro_refit_report.get("state", "skipped_no_pdf"),
             "pdf_geometry_summary": quality.get("pdf_geometry_summary", {"available": False, "pages_audited": 0}),
         },
         "slides_plan": slides_spec,
@@ -2053,8 +2122,10 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--strict", action="store_true")
     p_build.add_argument(
         "--no-preview",
+        "--skip-preview",
+        dest="no_preview",
         action="store_true",
-        help="Skip headless LibreOffice PDF/PNG rendering for fast unit/ablation tests.",
+        help="Skip headless LibreOffice PDF/PNG rendering and fall back to XML band measurement.",
     )
 
     args = parser.parse_args(argv)

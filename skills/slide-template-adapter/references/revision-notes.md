@@ -1,10 +1,10 @@
-# 模板适配引擎演进记录（v4.1.0）
+# 模板适配引擎演进记录（v5.0.0）
 
-## 4.1.0
-- 彻底消除因软性提示（如缺 `narrative_role`/讲稿、PDF 文本回读提示、弱锚点、缺本地预览）触发的状态降级（`partial` / 冗余待复核前缀）与页面暂缓；健康迁移与新建统一交付 `result.json["status"] == "completed"`。
-- 优化 `slides: []` 零配置整册自动迁移：自动同步 `slide_count_target` 为源稿页数，零误报页数冲突。
-- 强化模式 B（论文/数据套模板新建）：同步接入窄画布越界收进与上下沿横幅避让，同时保护模板原生页脚与页码。
-- 新增 PyMuPDF 渲染后 PDF 几何审计（逐行文本重叠、文本-前景图碰撞、页边界裁切与拥挤度），同步写入 `page-audit.json` 与 `template-adaptation-audit.json`；支持 Windows/Linux 自动定位 LibreOffice 与 `output_contract` / `task.md` 文件名自动对齐。
+## 5.0.0
+- 新增真 PDF 空白版式词级边界框实测（`probe_template_edge_bands`）：具备 LibreOffice 与 PyMuPDF 时实测母版/版式固定页眉与页脚的真实渲染高度，捕获大字号或换行视觉溢出其 XML 文本框的超大横幅，并平滑兼容无预览（`--no-preview`/`--skip-preview`）XML 几何回退。
+- 新增成稿 PDF 区域锚定整行页眉/页脚保真核验（`verify_edge_lines_in_pdf`）：要求完整物理行留在实测区域内并满足一一对应，彻底杜绝正文子串误匹配与碰撞误放行。
+- 新增单次渲染后安全字号微调（`single_pass_micro_refit`）：针对实测 PDF 字形越框且未锁定（`lock_size_ids`）的标题/正文/表头执行至多一次有界降字号（严守 `>= 16pt` 标题 / `>= 11pt` 正文 / `>= 9.5pt` 表头下限），仅在重渲染实测溢出严格下降且无新增碰撞与越底线时采用，否则干净回退初稿并写入 `warnings[]`。
+- 精简 `SKILL.md` 至紧凑高信号结构，持续保持零页面暂缓与非阻断 `status == "completed"` 交付护栏。
 
-## 3.3.x 基线能力（完整保留）
-- 模板页幅变更越界占位符局部成组收进（`fit_inherited_slots`）、上/下沿宽幅固定文字横幅自动留白（`_text_bands`）、`from_template` 与 `adapt_existing` 双布局策略、原生图表内嵌工作簿/合并表/图片裁切/组合图形/超链接/讲稿保真及 PDF 文本回读局部 `refit`。
+## 4.1.1
+- 消除软性提示触发的状态降级与页面暂缓；优化 `slides: []` 零配置整册迁移、模式 B 论文套模板新建与 PyMuPDF 渲染后 PDF 几何审计。

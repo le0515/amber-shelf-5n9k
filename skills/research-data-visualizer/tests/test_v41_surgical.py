@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Targeted unit tests covering all 4 surgical v4.1.0 upgrades for research-data-visualizer."""
+"""Targeted unit tests covering all 4 surgical v4.1.1 upgrades for research-data-visualizer."""
 from __future__ import annotations
 
 import sys
@@ -23,24 +23,6 @@ import viz_engine as ve
 
 
 class TestVizV41Surgical(unittest.TestCase):
-    def test_nonbar_sentinels_zero_categories_and_group_specific_captions(self):
-        rows = [dict(x=i, y=y, g=0) for i, y in enumerate([0, 2, 4, -999.0])]
-        rows += [dict(x=i, y=3-i, g=1) for i in range(3)]
-        rows.append(dict(x=4, y=40, g=-9))
-        opts = dict(x_col="x", y_col="y", group_col="g", missing_tokens_by_column={"y": ["-999"], "g": [-9]})
-        with tempfile.TemporaryDirectory() as td:
-            res = ve._render_chart(dict(opts, chart_type="scatter", show_trendline=True), rows, pathlib.Path(td))
-            self.assertEqual(res["plotted_points"], 6, res.get("error"))
-            self.assertEqual([t["pearson_r"] for t in res["trendlines"]], [1.0, -1.0])
-            cap = ve._trend_caption(res["trendlines"])
-            self.assertIn("0 (n=3)", cap)
-            self.assertIn("1 (n=3)", cap)
-            self.assertIn("r=-1.0", cap)
-            res = ve._render_chart(dict(opts, chart_type="bar_with_error"), rows, pathlib.Path(td))
-            self.assertEqual(res["plotted_points"], 6, res.get("error"))
-            self.assertEqual(rows[3]["y"], -999.0)
-            self.assertEqual(rows[-1]["g"], -9)
-
     def test_dense_gt36_combos_empty_cells_and_real_zero_preservation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

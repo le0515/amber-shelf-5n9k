@@ -1,4 +1,4 @@
-# 多步骤科研数据分析（v4.1.1）
+# 多步骤科研数据分析（v5.0.0）
 
 ## 好任务
 
@@ -8,10 +8,10 @@
 
 通过 5 阶段确定性编排引擎打通全链路：
 1. **只读摄入与对账**：登记输入 SHA-256、只读 URI 访问 SQLite，支持 `compare_rows` 逐行核对与 `compare_metrics` 指标核对；
-2. **非静默清洗、联表与派生**：记录 `cleaning-ledger.csv`、`row-lineage.csv` 与 `join-audit.json`，AST 白名单派生新列，IQR 异常值优先标列并保留敏感性复算；
-3. **双轨统计与多重校正**：参数与非参数并行输出，按 `family_id` 统一 Holm 校正；
-4. **出版级矢量与 300-DPI 成图**：同步输出可编辑 SVG、300-DPI PNG/PDF 及拼版概览图；
-5. **单源回填与契约终验**：报告数字 100% 从 `metrics-registry.json` 通过 `{{id.col.metric:.2f}}` 回填，支持 `contract_fields`/`result_extra`/`file_map` 对齐任意 `output_contract`。
+2. **非静默清洗、步骤级剔除台账与派生**：同步输出 `cleaning-ledger.csv`、`row-lineage.csv`、`exclusion-ledger.csv`（区分 `first_exclusion_step` 与 `all_triggered_exclusion_steps` 重叠诱因）、`stage-attrition.csv` 与 `join-audit.json`，并自动校验确定性重放一致性；
+3. **双轨统计、重名组消歧与多重校正**：参数与非参数并行输出，碰撞/截断组名在指标键、报表与图表中确定性消歧，按 `family_id` 统一 Holm 校正；
+4. **出版级矢量与 300-DPI 成图（含非零舍入守卫）**：同步输出可编辑 SVG、300-DPI PNG/PDF 及拼版概览图，小非零值绝不误显为 `0.00`；
+5. **顺序无关 `(group, metric)` 单源回填与逐字段分母溯源**：支持声明式 `report_bindings` 与键序无关行内绑定，逐字段将 `source_table`、`filter_stage`、`n`、`eligible_rows`、`missing_in_field`、`unit` 与字符偏移写入 `metric-provenance.json` 与 `claim-provenance.csv`，对齐任意 `output_contract`。
 
 ## 好效果
 

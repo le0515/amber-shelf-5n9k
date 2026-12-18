@@ -91,6 +91,10 @@ def prepare(spec, root):
             "uncertainty_note",
             "title",
             "title_shape_id",
+            "lock_size_ids",
+            "title_min_pt",
+            "body_min_pt",
+            "table_header_min_pt",
         }
         if unexpected:
             raise ValueError(
@@ -328,8 +332,62 @@ def select(doc, item, nbody):
     return nd.select_layout(doc, item, item["slide_number"])[0]
 
 
-def _text_bands(doc, slide):
-    """Reserve only visible, wide edge bands with actual template lettering."""
+def target_layout_pairs(template_path, spec, root):
+    """Determine distinct (master_index, layout_index) pairs used by spec without mutating spec."""
+    try:
+        from pptx import Presentation
+    except ImportError:
+        return []
+    doc = Presentation(str(template_path))
+    pairs = []
+    seen = set()
+    migrating = bool(spec.get("starting_deck_rel"))
+    orig = Presentation(str(source(root, spec["starting_deck_rel"]))) if migrating else None
+    for idx, raw_item in enumerate(spec.get("slides") or [], 1):
+        if not isinstance(raw_item, dict):
+            continue
+        item = dict(raw_item)
+        item.setdefault("slide_number", idx)
+        mi = item.get("master_index", 0)
+        if type(mi) != int or not 0 <= mi < len(doc.slide_masters):
+            continue
+        try:
+            if migrating and orig is not None:
+                k = item.get("source_slide", idx)
+                if not (type(k) == int and 1 <= k <= len(orig.slides)):
+                    continue
+                old = orig.slides[k - 1]
+                content = [
+                    s
+                    for s in old.shapes
+                    if not (
+                        s.is_placeholder and s.has_text_frame and not s.text.strip() and not nd.is_picture(s)
+                    )
+                ]
+                title = old.shapes.title
+                if "title_shape_id" in item:
+                    title = nd.shape_by_id(old, item["title_shape_id"])
+                title = next((s for s in content if title is not None and s.shape_id == title.shape_id), None)
+                body = [s for s in content if s is not title]
+                if spec.get("placement") == "uniform" and not any(k2 in item for k2 in ("layout_index", "layout_name")):
+                    layouts = doc.slide_masters[mi].slide_layouts
+                    matched = [j for j, layout in enumerate(layouts) if layout.name == old.slide_layout.name]
+                    if len(matched) == 1:
+                        item["layout_index"] = matched[0]
+                select(doc, item, len(body))
+                li = int(item["layout_index"])
+            else:
+                _, li = nd.select_layout(doc, item, idx)
+        except Exception:
+            continue
+        if (mi, li) not in seen:
+            seen.add((mi, li))
+            pairs.append((mi, li))
+    return pairs
+
+
+def _text_bands(doc, slide, edge_probe=None):
+    """Reserve visible edge bands combining XML banner bounds and real PDF-probed header/footer word bounds."""
     height, width = doc.slide_height, doc.slide_width
     layout = slide.slide_layout
     top, bottom = 0, height
@@ -343,12 +401,22 @@ def _text_bands(doc, slide):
             if s._element.xpath(".//p:cNvPr[@hidden='1' or @hidden='true']"):
                 continue
             x, y, w, h = nd.bounds(s)
-            if min(x+w, width)-max(0, x) < width*.70 or h <= 0 or h > height*.20:
+            if min(x + w, width) - max(0, x) < width * 0.70 or h <= 0 or h > height * 0.20:
                 continue
-            if y <= height*.02 and y+h > 0:
-                top = max(top, y+h + round(height*.01))
-            if y+h >= height*.98 and y < height:
-                bottom = min(bottom, y - round(height*.01))
+            if y <= height * 0.02 and y + h > 0:
+                top = max(top, y + h + round(height * 0.01))
+            if y + h >= height * 0.98 and y < height:
+                bottom = min(bottom, y - round(height * 0.01))
+    if isinstance(edge_probe, dict) and edge_probe.get("available"):
+        partname = str(layout.part.partname)
+        probed = (edge_probe.get("layouts") or {}).get(partname)
+        if isinstance(probed, dict):
+            pdf_top = int(probed.get("top_emu") or 0)
+            pdf_bottom = int(probed.get("bottom_emu") or height)
+            cand_top = max(top, pdf_top)
+            cand_bottom = min(bottom, pdf_bottom)
+            if cand_bottom - cand_top >= round(height * 0.25):
+                top, bottom = cand_top, cand_bottom
     return top, bottom
 
 
@@ -388,25 +456,10 @@ def fit_inherited_slots(doc, targets, band=None):
     return changed
 
 
-def auto_regions(doc, band, title=None):
-    """Fallback boxes for layouts without enough placeholders. Keep custom boxes intact."""
-    top, bottom = (v / doc.slide_height for v in band)
-    y = max(.035, top)
-    end = min(.89, bottom)
-    start = max(.23, y + .185)
-    if title is not None:
-        _, ty, _, th = nd.bounds(title)
-        edge = (ty + th) / doc.slide_height
-        if edge + .12 < end:
-            start = max(start, edge + .025)
-    return [.05, y, .90, .15], [.05, start, .90, end - start]
-
-
-def arrange(doc, sl, body, title, item):
+def arrange(doc, sl, body, title, item, edge_probe=None):
     targets = {p.placeholder_format.idx: p for p in sl.placeholders if role(p) not in (13, 15, 16)}
-    band = _text_bands(doc, sl)
+    band = _text_bands(doc, sl, edge_probe=edge_probe)
     previous = fit_inherited_slots(doc, targets, band)
-    heading, grid = auto_regions(doc, band, sl.shapes.title)
     choices = item.get("slots", [])
     plan = {c["shape_id"]: c for c in choices}
     available = {s.shape_id for s in body + ([title] if title is not None else [])}
@@ -442,7 +495,13 @@ def arrange(doc, sl, body, title, item):
             assign(obj, plan[obj.shape_id])
     if title is not None and title.shape_id not in result:
         slot = next((i for i, p in targets.items() if role(p) in (1, 3)), None)
-        assign(title, dict(idx=slot) if slot is not None else dict(box=heading))
+        if slot is not None:
+            assign(title, dict(idx=slot))
+        else:
+            band_top, band_bottom = band
+            title_top = max(0.035, band_top / doc.slide_height)
+            title_h = min(0.15, max(0.08, (band_bottom / doc.slide_height) - title_top - 0.02))
+            assign(title, dict(box=[0.05, title_top, 0.9, title_h]))
     todo = [s for s in body if s.shape_id not in result]
     free = [i for i, p in targets.items() if role(p) in (2, 4, 7, 18) and i not in used]
     if len(free) >= len(todo):
@@ -465,7 +524,16 @@ def arrange(doc, sl, body, title, item):
         if len(free) == 1 and role(targets[free[0]]) != 4:
             x, y, w, h = nd.bounds(targets[free[0]])
         else:
-            x, y, w, h = nd.box(doc, grid)
+            x, y, w, h = nd.box(doc, [0.05, 0.23, 0.90, 0.66])
+            band_top, band_bottom = band
+            title_end = 0
+            if title is not None and title.shape_id in result:
+                t_area = result[title.shape_id][1]
+                title_end = t_area[1] + t_area[3] + round(doc.slide_height * 0.02)
+            safe_top = max(y, band_top, title_end)
+            safe_bottom = min(y + h, band_bottom)
+            if safe_bottom - safe_top >= round(doc.slide_height * 0.20):
+                y, h = safe_top, safe_bottom - safe_top
         cols = 2 if len(todo) > 1 else 1
         rows = (len(todo) + cols - 1) // cols
         gap = round(doc.slide_width * 0.018)
@@ -489,9 +557,9 @@ def is_text(sh):
     return sh.has_text_frame and (sh.shape_type == 17 or sh.is_placeholder) and bool(sh.text.strip())
 
 
-def build(prs, spec, root, add_page):
+def build(prs, spec, root, add_page, edge_probe=None):
     if not spec.get("starting_deck_rel"):
-        return [add_page(prs, s, n, spec, root) for n, s in enumerate(spec["slides"], 1)]
+        return [add_page(prs, s, n, spec, root, edge_probe=edge_probe) for n, s in enumerate(spec["slides"], 1)]
     try:
         from pptx import Presentation
     except ImportError as exc:
@@ -527,7 +595,7 @@ def build(prs, spec, root, add_page):
             import geometry
             plan = geometry.positions(prs,orig,sl,content)
         else:
-            plan, targets, previous = arrange(prs, sl, body, title, item)
+            plan, targets, previous = arrange(prs, sl, body, title, item, edge_probe=edge_probe)
         ledger = []
         for obj in content:
             idx, area = plan[obj.shape_id]

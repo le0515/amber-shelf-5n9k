@@ -50,3 +50,4 @@ def make_fixture(inp,work,out,cid):
     (work/"layout.json").write_text(json.dumps(result,ensure_ascii=False),encoding="utf8")
     for job in spec["labels"]: job["verified_in_figure"]=True
     return spec
+

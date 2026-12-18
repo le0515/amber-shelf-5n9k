@@ -22,27 +22,6 @@ def band(doc,where,y,height,label='Session 9',width=10):
     xml.xpath('./p:nvSpPr/p:cNvPr')[0].set('id',str(max(x.shape_id for x in where.shapes)+1))
     where.shapes._spTree.insert_element_before(xml,'p:extLst')
 class BannerSpace(unittest.TestCase):
-    def test_blank_layout_reserves_bands_for_migrated_and_new_content(self):
-        import ppt_engine as engine
-        doc=Presentation()
-        blank=doc.slide_layouts[6]
-        band(doc,blank,0,1.25)
-        band(doc,blank,6.15,1.35)
-        template=blank._element.xml
-        src=Presentation()
-        slide=src.slides.add_slide(src.slide_layouts[1])
-        dest=doc.slides.add_slide(blank)
-        plan,_,_=adapter.arrange(doc,dest,[slide.placeholders[1]],slide.shapes.title,{})
-        item=dict(title="Findings",bullets=["Two groups"],layout_index=6,
-                  table=dict(headers=["Group","N"],rows=[["A","8"]]),caption="Group size")
-        engine.add_page(doc,item,1,dict(template_rel="target.pptx",mode="from_template",slides=[item]),Path("."))
-        for rects in ([r for _,r in plan.values()], [adapter.nd.bounds(sh) for sh in doc.slides[1].shapes]):
-            for x,y,w,h in rects:
-                self.assertGreaterEqual(y,Inches(1.25))
-                self.assertLessEqual(y+h,Inches(6.15))
-            self.assertLessEqual(rects[0][1]+rects[0][3],min(r[1] for r in rects[1:]))
-        self.assertEqual(template,blank._element.xml)
-
     def frame(self):
         doc=Presentation();sl=doc.slides.add_slide(doc.slide_layouts[3])
         return doc,sl

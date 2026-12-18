@@ -1,6 +1,6 @@
 # 科研统计分析与结果解读
 
-版本 4.1.1 · MIT
+版本 5.0.0 · MIT
 
 对 CSV、TSV、JSON 和 SQLite 进行描述统计、组间或配对比较、相关、列联分析与回归。按独立样本核对分母，执行 Shapiro-Wilk/Levene 前提诊断，双轨报告参数/非参数结果、效应量、95% 区间、Holm/BH 多重比较校正与 IQR 敏感性结果。
 
@@ -24,12 +24,10 @@ python3 -B examples/run_demo.py ../demo-02
 - [测试说明](benchmarks/BENCHMARK.md)列出回归与专项检查命令。
 - [任务与交付](SUBMISSION.md)说明适用范围与使用价值。
 
-## v4.1.0 升级亮点
+## v5.0.0 升级亮点
 
-- 将观察性数据因果措辞/来源措辞正则检查转为非阻断 `warnings[]` 与 `uncertainty[]`（不再作为致命 `errors` 导致整次交付失败）。
-- 将次要分析不可估计项留存至 `warnings[]` 与 `unavailable_analyses`，仅在零可用分析、缺失必交件或显式 `compare_snapshot` 失配等硬问题时降级为 `partial`。
-- 新增 `file_map` 与 `contract_fields`/`result_extra` 支持，并在 `SKILL.md` 中内嵌前提检验决策树与最小工作规格。
-
-## 4.1.1
-
-配对 t 检验增加双侧 Wilcoxon 敏感性结果，单独报告零差值。主检验与多重校正口径保持一致。
+- **2×2 Newcombe-Wilson 风险差 95% CI**：在 `categorical_chi2` / `binary_comparison` / `proportion_test` 上自动计算 Newcombe-Wilson 风险差 95% CI、OR 与双侧 Fisher 精确检验，满足组别反转反对称性（CI 精确反号、双侧 $p$ 不变）。
+- **配对符号检验非平局分母与 Clopper-Pearson 95% CI**：在 `paired_sign` 及 `paired_t` 伴生块中同步报告原始配对数 $N$、非平局分母 `n_nonzero`、平局数及精确 Clopper-Pearson Beta 95% CI。
+- **大常数平移不变性（$10^{11}$–$4\times 10^{15}$）**：在 Welch $t$、配对 $t$、方差、矩统计、Mann-Whitney $U$ 与置换检验前自动执行共享精确 Decimal 枢轴中心化，彻底消除灾难性相消。
+- **非阻断逐单元/整对留一敏感性审计**：对 $n \le 200$ 自动评估方向反转、过零及可选 `practical_threshold` 跨越，完整导出至 `result.json`、`statistical-assumptions-and-sensitivity.csv` 与 `statistical-report.md`，严格非阻断。
+- 完整保留 v4.1.1 非阻断软告警、`file_map`、`contract_fields`/`result_extra` 与 SQLite 逐行对账能力。

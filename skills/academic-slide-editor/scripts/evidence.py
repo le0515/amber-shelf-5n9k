@@ -365,7 +365,7 @@ def quoted(text, fragment):
 def patch_evidence(slide, spans, root):
     issues = []
     for patch in slide.get("patches",[]):
-        target = patch.get("new", "")
+        target = str(patch.get("new", ""))
         src = patch.get("source")
         if "source" in patch:
             located = (_matching_lines(root,src,target) if isinstance(src,dict) and
@@ -404,7 +404,7 @@ def check_slide(slide, texts, root):
             a["source_rel"] == crop["source_rel"] and a.get("page") == crop["page"] for a in anchors
         ):
             raise ValueError("PDF crop requires caption and explicit same-page anchor")
-    rows = chart_rows(root, slide["chart"]) if slide.get("chart") else None
+    rows = chart_rows(root, slide["chart"]) if (slide.get("chart") and slide["chart"].get("source_rel")) else None
     values = [quantities(x["quote"] if slide.get("check_quoted_numbers") else x["context"])
               + _row_metrics(x, texts) for x in spans]
     notes_str = format_speaker_notes(slide.get("speaker_notes", ""))
@@ -421,7 +421,7 @@ def check_slide(slide, texts, root):
         notes_str,
         *tbl_cells,
     ]
-    body.extend(p["new"] for p in slide.get("patches", []) if "new" in p)
+    body.extend(str(p["new"]) for p in slide.get("patches", []) if "new" in p)
     # Strip pure structural references (Fig. 2, Table 1, Section 3) & speaker-note pacing markers before numeric grounding
     claim_sources = [
         strip_structural_refs(slide.get("title", "")),
@@ -430,7 +430,7 @@ def check_slide(slide, texts, root):
         strip_structural_refs(strip_staging_numbers(notes_str)),
         *tbl_cells,
     ]
-    claim_sources.extend(p["new"] for p in slide.get("patches", []) if "new" in p)
+    claim_sources.extend(str(p["new"]) for p in slide.get("patches", []) if "new" in p)
     claims = quantities("\n".join(claim_sources))
     for m in slide.get("verified_metrics", []):
         claims += quantities(m)

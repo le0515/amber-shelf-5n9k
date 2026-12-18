@@ -1,4 +1,4 @@
-# Reviewer Guide — `scientific-data-cleaner` v4.1.1
+# Reviewer Guide — `scientific-data-cleaner` v5.0.0
 
 ## Architecture Overview
 
@@ -10,7 +10,7 @@
 | `references/domain-rules.md` | 5-state taxonomy, case-sensitive SI conversion, scientific notation, date ambiguity, deduplication, and physical QC policies |
 | `assets/clean-spec-template.json` | Reusable declarative `clean-spec.json` template |
 | `examples/minimal-demo/` | Synthetic dirty published aggregate table with UTF-8 BOM, mojibake, full-width digits, `-999`, `<LOD`, true `0`, mixed units, physical outlier, and near-duplicate primary key |
-| `tests/test_workflow.py` & `tests/test_v41_surgical.py` | E2E workflow tests + targeted surgical tests for every v4.1.0 capability |
+| `tests/test_workflow.py`, `tests/test_v41_surgical.py` & `tests/test_v5_upgrades.py` | E2E workflow tests + targeted unit tests for v4.1.1 & v5.0.0 capabilities |
 | `benchmarks/run_ablation.py` | 6 adversarial probes confirming guardrail detection |
 
 ## Independent Verification Checklist

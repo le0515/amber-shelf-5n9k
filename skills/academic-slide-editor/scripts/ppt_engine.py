@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native academic slides. Specialist module: editor, v4.1.1."""
+"""Native academic slides. Specialist module: editor, v5.0.0."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ import native_deck as native
 import evidence
 import editor as specialist
 
-ENGINE_VERSION = "4.1.1"
+ENGINE_VERSION = "5.0.0"
 DEFAULT_PPTX_NAME = "academic-presentation.pptx"
 
 
@@ -1289,7 +1289,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                         source_slide=snum,
                         shape_ids=[p["shape_id"] for p in sl.get("patches", [])],
                         images=[p["image_rel"] for p in sl.get("patches", []) if p.get("image_rel")],
-                        chart=evidence.chart_rows(input_dir, sl["chart"]) if sl.get("chart") else None,
+                        chart=evidence.chart_rows(input_dir, sl["chart"]) if (sl.get("chart") and sl["chart"].get("source_rel")) else None,
                     )
                 )
             else:
@@ -1373,6 +1373,9 @@ def cmd_build(args: argparse.Namespace) -> int:
     if len(diffs) != len(slides_spec):
         errors.append("slide numbering gap or missing diff; inspect spec")
     warnings.extend(build_notes)
+    for d in diffs:
+        for aw in d.get("axis_warnings") or []:
+            warnings.append(f"p{d.get('slide_number', '?')}: {aw}")
 
     expected_min = len(slides_spec) if spec.get("mode", "from_template") != "edit_existing" else 1
     pptx_ok, actual_slides, pptx_errs = _verify_pptx_package(pptx_path, expected_min)
@@ -1463,6 +1466,19 @@ def cmd_build(args: argparse.Namespace) -> int:
             for item in quality["visual_comparison"].get("pages", []):
                 if item["action"] == "preserved" and item["changed_percent"]:
                     warnings.append(f"p{item['final_page']}: compare rendered original with saved page")
+            orig_pdf_path = quality["visual_comparison"].get("original_pdf")
+            if orig_pdf_path and spec.get("mode") == "edit_existing":
+                rdiff = native.audit_render_pixel_diff(
+                    evidence.source(input_dir, spec["starting_deck_rel"]),
+                    pptx_path,
+                    orig_pdf_path,
+                    output_dir / preview_info["pdf_file"],
+                    diffs,
+                    try_import_pymupdf(),
+                )
+                quality["render_diff_audit"] = rdiff
+                for adv in rdiff.get("advisories") or []:
+                    warnings.append(f"render_diff:{adv}")
         except Exception as err:
             warnings.append("Before/after comparison: " + str(err))
     if preview_info.get("pdf_file"):
@@ -1690,10 +1706,20 @@ def cmd_build(args: argparse.Namespace) -> int:
                 lines.append("新增页　" + d["after_title"])
             for op in d.get("operations", []):
                 label = op.get("shape_name", "演讲备注")
-                if "cell" in op:
+                if "cell" in op and isinstance(op["cell"], list):
                     label += f"（第 {op['cell'][0] + 1} 行第 {op['cell'][1] + 1} 列）"
                 if op["operation"] == "replace_image":
                     lines.append(f"- {label}　换用 {op['image_rel']}，在原图框内等比居中。")
+                elif op["operation"] == "update_chart_point":
+                    lines.append(
+                        f"- {label}　{op['series']} / {op['category']}（{op['sheet']}!{op['cell']}）　{op['before_value']} → {op['after_value']}"
+                    )
+                    if op.get("workbook_verified"):
+                        lines.append("  已双向回读核对图表 XML 缓存与内嵌工作簿单元格（保留原数字格式）。")
+                elif op["operation"] == "nudge_chart_label":
+                    lines.append(
+                        f"- {label}　微调数据标签 {op['series']} / {op['category']}（pos={op.get('position') or 'manual'}, dx={op.get('dx')}, dy={op.get('dy')}），内嵌工作簿零改动。"
+                    )
                 elif op["operation"] == "replace_chart_data":
                     old_chart, new_chart = op["before"], op["after"]
 
@@ -1719,7 +1745,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                         lines.append(f"- {label}　{series} / {category}　{value(a)} → {value(b)}")
                 else:
                     lines.append(f"- {label}　{short(op['before'])} → {short(op['after'])}")
-                if op.get("workbook_verified"):
+                if op.get("workbook_verified") and op.get("source"):
                     lines.append(f"  数据文件 {op['source']['source']}，已核对图表和内嵌工作簿。")
             lines.append("")
         keep = [str(p["page"]) for p in quality["pages"] if p.get("untouched_xml")]
@@ -1750,6 +1776,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             "png_count": len(preview_info.get("png_previews", [])),
             "contact_sheet": "deck_contact_sheet.png" if (output_dir / "deck_contact_sheet.png").is_file() else None,
             "pdf_geometry_summary": quality.get("pdf_geometry_summary", {"available": False, "pages_audited": 0}),
+            "render_diff_audit": quality.get("render_diff_audit", {"available": False}),
         },
         "slides_plan": slides_spec,
         "change_records": diffs,

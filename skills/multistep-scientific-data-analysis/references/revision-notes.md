@@ -1,6 +1,13 @@
 # 本地修订说明
 
-## 4.1.0
+## 5.0.0
+
+- 新增步骤级剔除台账 `exclusion-ledger.csv`（区分 `first_exclusion_step` 与 `all_triggered_exclusion_steps` 重叠诱因）与 `stage-attrition.csv`（含各阶段计数与集合 SHA-256），并在 `result.json` 与 `validation.json` 中输出确定性重放核验 `deterministic_replay_match`。
+- 新增顺序无关完整 `(group, metric)` 报告绑定（声明式 `report_bindings` + 行内 `AID[k1=v1,k2=v2].field.metric`）与逐字段真分母溯源，导出 `metric-provenance.json` 与带精确字符偏移的 `claim-provenance.csv`，完整保留 `report-bindings.csv`。
+- 全链路接入非零舍入守卫 `_format_num_safe`，防止小非零值（如 `0.0004`）在报告和图表中被舍入显示为 `0.00`。
+- 新增重名/碰撞组标签确定性消歧 `_disambiguate_group_labels`，并在 `group_label_map`、报告分组表与 SVG/PNG 图表中保持一致。
+
+## 4.1.1
 
 - 解耦软性提示与硬性流水线故障：当主表清洗、主要分析、图表与报告均成功且无缺失必交件/未解析占位符时，次要常量列/样本不足、相似度列名解析、额外未用单位条目或可选 SQL 提醒仅留存 `warnings[]`，不再误将完整交付降级为 `partial` 或阻断 `verify_delivery.py`。
 - 新增 `contract_fields` / `result_extra` 顶层字段映射、`file_map` 定向文件映射及常见规范交付文件名安全别名，并在 `core_guardrails` 中增强 JSON Schema `properties` 与扁平 `required_fields` 双模式自动回填。

@@ -1,1 +1,1 @@
-https://github.com/le0515/bohrium-research-skills/tree/941fbbe70f83207d005122182a2e4eae07010019/skills/scientific-data-cleaner
+https://github.com/<YOUR_GITHUB_USERNAME>/<YOUR_REPO_NAME>/tree/<40_CHAR_COMMIT_SHA>/skills/scientific-data-cleaner

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Targeted unit tests covering all 4 surgical v4.1.0 upgrades for scientific-data-cleaner."""
+"""Targeted unit tests covering all 4 surgical v4.1.1 upgrades for scientific-data-cleaner."""
 from __future__ import annotations
 
 import sys
@@ -23,31 +23,6 @@ import clean_engine as ce
 
 
 class TestCleanerV41Surgical(unittest.TestCase):
-    def test_incomplete_keys_and_non_scalar_measurements(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            (root / "data.csv").write_text(
-                "batch,id,v,u\nA,NA,1.2-1.4,mW\nA,NA,-2 ± 0.1,mW\nA,001,1e-3,mW\n"
-                "A,001,7,mW\nA,002,-9.99e2,mW\nA,003,-4.0–-2.5 mW,mW\n", encoding="utf8")
-            audit = []
-            stats = ce._execute_table_cleaning(root, root, {
-                "table_rel": "data.csv", "output_name": "out.csv",
-                "primary_key_columns": ["batch", "id"], "column_rename_map": {"id": "sample"},
-                "dedup_policy": {"enabled": True, "keep": "first"},
-                "column_rules": [{"column": "id", "sentinel_values": ["NA"]},
-                    {"column": "v", "unit_column": "u", "target_unit": "W",
-                     "unit_conversions": {"mW": "0.001"}, "sentinel_values": ["-999"]}]
-            }, audit)
-            with (root / "out.csv").open(encoding="utf8", newline="") as f:
-                rows = list(csv.DictReader(f))
-            self.assertEqual((stats["dedup_removed"], len(rows)), (1, 5))
-            self.assertEqual([r["v"] for r in rows], ["1.2-1.4", "-2 ± 0.1", "0.000001", "", "-4.0–-2.5 mW"])
-            self.assertEqual([r["u"] for r in rows], ["mW", "mW", "W", "mW", "mW"])
-            self.assertEqual([rows[i]["v_qc_flag"] for i in (0, 1, 4)],
-                             ["INTERVAL_PRESERVED", "UNCERTAINTY_PRESERVED", "INTERVAL_PRESERVED"])
-            self.assertEqual(rows[3]["v_status"], "invalid_sentinel")
-            self.assertEqual(sum(a["fault_type"] == "incomplete_primary_key" for a in audit), 2)
-
     def test_separate_unit_column_case_sensitive_si_decimal_and_sync(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

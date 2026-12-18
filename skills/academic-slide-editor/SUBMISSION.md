@@ -1,15 +1,15 @@
-# 学术演示稿精准修订引擎（`academic-slide-editor` v4.1.1）
+# 学术演示稿精准修订引擎（`academic-slide-editor` v5.0.0）
 
 ## 好任务
-研究者在组会、答辩或投稿返修前常收到局部修订意见，需要精准更新指定页的结论措辞、表格单元格、实验原图与原生图表数据，并确保修订后演示稿完全可编辑、未改页面与原有讲稿零漂移、原稿有完整备份可追溯。
+研究者在组会、答辩或投稿返修前常收到局部修订意见，需要精准更新指定页的结论措辞、表格单元格、实验原图、原生图表单个数据点或重叠数据标签，并确保修订后演示稿完全可编辑、数字格式与样式无损、未改页面与原有讲稿零漂移、原稿有完整备份可追溯。
 
 ## 好作品
-本 Skill 采用 `init → build + verify` 闭环（入口 [SKILL.md](SKILL.md)，操作细节见 [references/domain-rules.md](references/domain-rules.md)），v4.1.0 在高精度本地对象编辑引擎基础上完成关键工程化升级：
-1. **高保真原位编辑与二次回读**：支持跨格式 run 文本替换（保护手动换行与动态页码域）、`replace_paragraphs`、`replace_cell`（含合并单元格保护）、`replace_image`（原图框内等比居中）、原生 `chart` 缓存与内嵌 Excel 工作簿同步，以及 `action: "append"` 和 `mode: "from_template"`；自动输出 `starting_deck_backup.pptx`、`slide-diff-ledger.json` 与 `slide-diff-report.md`，保存后二次打开校验未改页 XML 哈希、`reopened_match` 与 `workbook_verified`。
-2. **彻底消除误阻断与修订回退**：清晰区分真实结构性错误（缺源文件、非法 `shape_id`、PPTX 损坏、母版/未改页漂移、契约必需文件缺失）与软性审阅提示（缺失 `source_anchors`、未逐字匹配引文、缺本地预览等）；绝不因锚点告警丢弃或暂缓用户请求的页面编辑，健康交付统一输出 `status == "completed"` 与简洁客观的修订摘要。
-3. **PyMuPDF 渲染后 PDF 几何审计与前后视觉对照**：自动调用 LibreOffice 与 PyMuPDF 生成 `before_after_diff.png` 与 `deck_contact_sheet.png`，并对渲染 PDF 每页执行文本-文本重叠、文本-前景图重叠、页边界裁切与拥挤度实测（输出至 `page-audit.json`），无渲染器时优雅降级不报错。
-4. **完整 `output_contract` 自动适配**：自动解析 `case.json`、`output_contract` 与 `task.md` 要求的输出 `.pptx`/`.pdf` 命名及结果字段。
+本 Skill 采用 `init → build + verify` 闭环（入口 [SKILL.md](SKILL.md)，操作细节见 [references/domain-rules.md](references/domain-rules.md)），v5.0.0 在精准原位编辑与二次回读基础上完成四项关键升级：
+1. **原生类别图表定点编辑加固（`update_chart_point`）**：支持柱状图、水平条形图与折线图无歧义查找（安全拦截重复分类与歧义系列），同步修改图表 XML `<c:numCache>` 与内嵌 `.xlsx` 单元格并保留原 `<c:formatCode>` 与工作簿单元格样式，保证其余未改包部件零漂移；若更新值超出固定轴限，发出清晰非阻断 `warnings[]`。
+2. **可选单点数据标签避让微调（`nudge_chart_label`）**：纯 opt-in 操作，针对单点写入标准 OOXML `<c:dLbl>`（`<c:layout><c:manualLayout>` 与/或 `<c:dLblPos>`），不改动内嵌工作簿与任何其他页面。
+3. **非阻断前后渲染 PDF 像素差分审计（`render_diff_audit`）**：配合 LibreOffice 与 PyMuPDF 在同环境下对比修订前后 PDF 的逐页 RGB 像素，确认未改页 0 像素变化，并自动检出被遮挡的隐形替换（如 `replace_image` 在 XML 成功却在目标框内产生 0 像素变化），结果写入 `page-audit.json["render_diff_audit"]` 与 `warnings[]`，绝不阻断或降级健康成稿。
+4. **全量对象保真与零自毁交付**：完整支持跨格式 run 改字、多段精简、`replace_cell`、`replace_image`、整表 `chart` 同步、`append` 与 `from_template`；绝不因软性审阅提示丢弃修订或将有效成稿标为 `partial`。
 
 ## 好效果
-- **全量回归与消融验证**：离线单元测试覆盖富文本跨 run 改字、表格单元格与原生图表工作簿同步、原位换图、无锚点修订忠实落盘、未改页 XML 零漂移、`from_template` 新建、PyMuPDF 真实 PDF 几何审计及严格模式消融探针，100% 通过。
-- **真实 LibreOffice + PyMuPDF 端到端实测**：在临时靶场完成全流程实测，生成真 PDF、逐页 PNG、`before_after_diff.png`、`deck_contact_sheet.png` 与 `page-audit.json["pdf_geometry_summary"]`，`result.json["status"] == "completed"` 且 `preflight_skill.py` 零错误零警告通过。
+- **全量回归与消融验证**：离线单元测试覆盖柱/条/折线图定点双同步、重复分类拦截、超固定轴限非阻断警告、单点标签微调与工作簿零改动、未改页 0 像素与遮挡换图检测、跨格式 run 改字、未改页 XML 零漂移及严格模式消融探针，100% 通过。
+- **真实 LibreOffice + PyMuPDF 端到端实测**：在临时靶场完成含原生图表定点编辑、标签微调、未改页 0 像素核验与遮挡检测的真实渲染全流程，`result.json["status"] == "completed"` 且 `preflight_skill.py` 零错误零警告通过。

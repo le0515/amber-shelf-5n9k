@@ -1,5 +1,28 @@
 #!/usr/bin/env python3
-"""Profile CSV, JSON and SQLite data, render reproducible charts and verify the plotted values."""
+"""Publication-Grade Research Data Visualization & Provenance Audit Engine (v5.0.0).
+
+Zero-dependency Python 3.9+ stdlib core (native CSV/TSV/JSON + SQLite3 reader + pure-SVG fallback)
+plus optional Matplotlib publication rendering (editable SVG `svg.fonttype='none'`, PDF `fonttype=42`,
+300-DPI PNG, Okabe-Ito colorblind-safe palette & distinct markers):
+  1. `init`: Profiles 100pct of `/input/` CSV/TSV/JSON tables and SQLite `.db`/`.sqlite` databases
+     (exact row counts, column types, missing/duplicate counts, numeric min/mean/median/sd/max,
+     categorical levels); dumps 32 KB `corpus-digest.md`, `data-profile.json`, `inputs-inventory.csv`,
+     prefilled `viz-spec.starter.json`, and an honest `partial` checkpoint.
+  2. `build`: Enforces deterministic scientific-visualization guardrails:
+     (1) Data-schema & exact row-count reconciliation against actual `/input/` CSV or SQLite tables,
+     (2) Explicit cleaning & anomaly policy (`cleaning_rules[]`),
+     (3) Valid chart-type selection (`scatter`, `box`, `violin`, `bar_with_error`, `point_summary`,
+         `line`, `histogram`, `heatmap_corr`) with rationale and rejected-alternative justification,
+     (4) Honest axis & baseline discipline (`truncated_baseline=False` on bars; explicit SD/SE/t-CI95
+         error bars with graceful `n=1` and zero-dispersion safety + exact error-bar endpoint ledger),
+     (5) Measured glyph-extent title/subtitle/legend/axis/tick layout with zero-clipping guard and
+         post-render boundary/margin/collision audit (`layout_audit`),
+     (6) Multi-variable correlation matrix pairwise valid `n` ledger distinguishing `insufficient_n`
+         (`n < 3`) from `constant_variable` (`r = null`),
+     (7) Real editable `.svg` + 300-DPI `.png` + `.pdf` + `figure_composite.png` + CVD audit export,
+     (8) Reproducible `plot_repro.py`, `figure_data_summary.csv`, `viz-summary-stats.csv`,
+         `verify_data_viz.py`, `data-provenance-audit.json`, `result.json`, and `validation.json`.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +30,6 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
-from importlib.util import find_spec
 import csv
 import datetime
 import html
@@ -19,6 +41,9 @@ import re
 import shutil
 import sqlite3
 import statistics
+import textwrap
+import unicodedata
+import xml.etree.ElementTree as ET
 from typing import Any
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -41,7 +66,7 @@ from core_guardrails import (
     write_text_lf,
 )
 
-ENGINE_VERSION = "4.1.1"
+ENGINE_VERSION = "5.0.0"
 
 _T_CRIT_95 = {
     1: 12.706205, 2: 4.302653, 3: 3.182446, 4: 2.776445, 5: 2.570582,
@@ -72,10 +97,11 @@ OKABE_ITO = ["#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "
 MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
 HATCHES = ["", "//", "..", "xx", "\\\\", "++", "--", "oo"]
 
-VALID_CHART_TYPES = {"scatter", "box", "violin", "bar_with_error", "line", "histogram", "heatmap_corr", "passthrough"}
+VALID_CHART_TYPES = {"scatter", "box", "violin", "bar_with_error", "point_summary", "line", "histogram", "heatmap_corr", "passthrough"}
 VALID_ERROR_DEFS = {"sd", "se", "ci95", "iqr", "none"}
 
 _ID_NAME_RE = re.compile(r"^(?:id|row_?id|sample_?id|record_?id|obs_?id|subject_?id|item_?id|index|idx|seq|pk)$", re.I)
+_TIME_X_RE = re.compile(r"(?:age|time|day|hour|min|sec|week|month|year|step|dose|conc|temp|cycle|epoch|period|visit)", re.I)
 _DEUT_MAT = (0.625, 0.375, 0.0, 0.0, 0.70, 0.30, 0.0, 0.0, 0.0, 0.30, 0.70, 0.0)
 _PROT_MAT = (0.56667, 0.43333, 0.0, 0.0, 0.55833, 0.44167, 0.0, 0.0, 0.0, 0.24167, 0.75833, 0.0)
 _DATE_FMTS = ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m", "%Y/%m")
@@ -514,36 +540,23 @@ def _to_float(val: Any) -> float | None:
         return None
 
 
-def _mask_missing(rows, markers):
-    """Apply declared missing codes once per chart, copying only affected records."""
-    masked = list(rows)
-    for col, tokens in markers.items():
-        labels = {str(t).strip().casefold() for t in tokens}
-        nums = {_to_float(t) for t in tokens} - {None}
-        for i, row in enumerate(masked):
-            value = row.get(col)
-            if str(value).strip().casefold() in labels or (nums and _to_float(value) in nums):
-                if row is rows[i]:
-                    masked[i] = row.copy()
-                masked[i][col] = ""
-    return masked
-
-
-def _trend_caption(lines):
-    return " | *Trendline*: " + " · ".join(
-        f"{t['group']} (n={t['n']}) r={t['pearson_r']}, rho={t['spearman_rho']}, "
-        f"R^2={t['r2']}, p={t['p_value']:.3g}" for t in lines)
-
-
-def _group_samples(rows, chart, group, outcome):
-    samples = {}
-    for row in rows:
-        value = _to_float(row.get(outcome))
-        if value is not None:
-            label = str(row.get(group, "(missing)")) if group else "All"
-            samples.setdefault(label, []).append(value)
-    labels = _resolve_group_order(chart, list(samples))
-    return samples, labels, sum(map(len, samples.values()))
+def _parse_value(val: Any, missing_tokens: list[Any] | None = None) -> float | None:
+    """Parse numeric value while honoring optional per-column missing tokens; genuine 0 is ALWAYS preserved."""
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    if missing_tokens:
+        s_low = s.casefold()
+        for tok in missing_tokens:
+            ts = str(tok).strip()
+            if s_low == ts.casefold():
+                return None
+            tf, vf = _to_float(ts), _to_float(s)
+            if tf is not None and vf is not None and vf == tf:
+                return None
+    return _to_float(s)
 
 
 def _format_gap_caption(res: dict[str, Any], is_cjk: bool = False) -> str:
@@ -786,7 +799,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "files_count": len(inventory),
         "tables_profiled": len(profiles),
-        "matplotlib_available": find_spec("matplotlib") is not None,
+        "matplotlib_available": try_import_optional("matplotlib") is not None,
         "inventory": inventory,
         "unreadable_files": unreadable,
     }
@@ -956,6 +969,537 @@ def _render_pure_svg_fallback(chart: dict[str, Any], rows: list[dict[str, Any]],
     return {"exported": [out_svg.name], "plotted_points": plotted, "backend": "stdlib_svg_fallback"}
 
 
+def _display_width_units(text: str) -> float:
+    return sum(2.0 if unicodedata.east_asian_width(ch) in ("W", "F") else 1.0 for ch in text)
+
+
+def _wrap_cjk_aware(text: str, max_units: float) -> list[str]:
+    """Wrap text cleanly at whitespace/CJK boundaries while preserving every non-whitespace token."""
+    raw_text = str(text or "").strip()
+    if not raw_text:
+        return []
+    budget = max(8.0, float(max_units))
+    out: list[str] = []
+    for raw_line in raw_text.splitlines():
+        if not raw_line.strip():
+            continue
+        buf = ""
+        tokens = re.findall(r"[^\s\u2e80-\u9fff\uf900-\ufaff]+|[\u2e80-\u9fff\uf900-\ufaff]|\s+", raw_line)
+        for tok in tokens:
+            if buf and not tok.isspace() and _display_width_units(buf + tok) > budget:
+                if tok[0] in "\uff09\u3002\uff0c\u3001\uff1a\uff1b%]\u2103),.:;":
+                    buf += tok
+                    continue
+                if buf.strip():
+                    out.append(buf.rstrip())
+                buf = tok.lstrip()
+            else:
+                buf += tok
+        if buf.strip():
+            out.append(buf.strip())
+    return out or [raw_text]
+
+
+def _measure_text_px(
+    text: str,
+    fontsize_pt: float,
+    dpi: float = 300.0,
+    bold: bool = False,
+    renderer: Any = None,
+    fontprops: Any = None,
+) -> tuple[float, float, str]:
+    """Measure multi-line text pixel extent via Matplotlib renderer, Pillow font metrics, or heuristic fallback."""
+    lines = [ln for ln in str(text or "").splitlines() if ln.strip()] or [""]
+    if renderer is not None and fontprops is not None:
+        try:
+            max_w = 0.0
+            total_h = 0.0
+            for ln in lines:
+                w, h, _ = renderer.get_text_width_height_descent(ln, fontprops, ismath=False)
+                max_w = max(max_w, float(w))
+                total_h += float(h) * 1.25
+            return max_w, max(total_h, fontsize_pt * dpi / 72.0), "matplotlib_renderer"
+        except Exception:
+            pass
+    px_size = max(8, int(round(fontsize_pt * dpi / 72.0)))
+    pil_font = _load_pil_font(px_size, bold=bold)
+    if pil_font is not None:
+        try:
+            max_w = 0.0
+            total_h = 0.0
+            for ln in lines:
+                bb = pil_font.getbbox(ln)
+                max_w = max(max_w, float(bb[2] - bb[0]))
+                total_h += float(max(bb[3] - bb[1], px_size)) * 1.25
+            return max_w, max(total_h, float(px_size)), "pillow_font"
+        except Exception:
+            pass
+    factor = 0.62 if bold else 0.56
+    char_px = fontsize_pt * (dpi / 72.0) * factor
+    max_w = max((_display_width_units(ln) * char_px for ln in lines), default=0.0)
+    total_h = len(lines) * fontsize_pt * (dpi / 72.0) * 1.28
+    return max_w, total_h, "heuristic_estimate"
+
+
+def _resolve_error_mode(chart: dict[str, Any]) -> str:
+    raw = chart.get("error_bar_definition")
+    if raw is None or str(raw).strip() == "":
+        raw = chart.get("error_bar")
+    if raw is None or str(raw).strip() == "":
+        raw = chart.get("error_mode")
+    mode = str(raw if raw is not None else "none").strip().lower()
+    if mode in ("t", "t_ci95", "t95", "ci_95"):
+        return "ci95"
+    return mode or "none"
+
+
+def _compute_error_summary(values: list[float], error_mode: str) -> dict[str, Any]:
+    """Compute mean/median and explicit SD/SE/t-CI95/IQR endpoints safely for n=1 and zero-dispersion groups."""
+    n = len(values)
+    mean_v = statistics.fmean(values)
+    sd_v = statistics.stdev(values) if n >= 2 else None
+    se_v = (sd_v / math.sqrt(n)) if (sd_v is not None) else None
+    edef = error_mode.lower()
+    if edef == "none":
+        return {
+            "n": n, "mean": mean_v, "estimate": mean_v, "sd": sd_v, "se": se_v,
+            "error_mode": edef, "definition": edef, "error": 0.0,
+            "err_low": None, "err_high": None, "t_critical": None,
+            "state": "none", "note": "no error bar requested",
+        }
+    if n < 2:
+        return {
+            "n": n, "mean": mean_v, "estimate": mean_v, "sd": None, "se": None,
+            "error_mode": edef, "definition": edef, "error": None,
+            "err_low": None, "err_high": None, "t_critical": None,
+            "state": "one_observation",
+            "note": "one_observation: n=1 cannot estimate dispersion; drawn without error bar",
+        }
+    if edef == "iqr":
+        q1, q2, q3 = statistics.quantiles(values, n=4, method="inclusive")
+        zero_disp = (q3 - q1) <= 0.0
+        return {
+            "n": n, "mean": mean_v, "estimate": q2, "sd": sd_v, "se": se_v,
+            "error_mode": edef, "definition": edef, "error": [q2 - q1, q3 - q2],
+            "err_low": q1, "err_high": q3, "t_critical": None,
+            "state": "zero_dispersion" if zero_disp else "drawn",
+            "note": (f"zero_dispersion: all n={n} observations have identical quartiles (IQR=0)"
+                     if zero_disp else f"iqr (Q1..Q3 around median, n={n})"),
+        }
+    assert sd_v is not None and se_v is not None
+    t_crit: float | None = None
+    if edef == "se":
+        delta = se_v
+    elif edef == "ci95":
+        t_crit = _t_crit_95(n - 1)
+        delta = t_crit * se_v
+    else:
+        delta = sd_v
+    if not math.isfinite(delta):
+        delta = 0.0
+    zero_disp = delta == 0.0
+    if zero_disp:
+        note = f"zero_dispersion: all n={n} observations identical (SD=0; zero-length {edef} bar)"
+    elif edef == "ci95" and t_crit is not None:
+        note = f"ci95 via Student-t (df={n - 1}, t_crit={t_crit:.4f}, n={n})"
+    else:
+        note = f"{edef} error bar (n={n})"
+    return {
+        "n": n, "mean": mean_v, "estimate": mean_v, "sd": sd_v, "se": se_v,
+        "error_mode": edef, "definition": edef, "error": delta,
+        "err_low": mean_v - delta, "err_high": mean_v + delta, "t_critical": t_crit,
+        "state": "zero_dispersion" if zero_disp else "drawn",
+        "note": note,
+    }
+
+
+def _format_error_caption(res: dict[str, Any], is_cjk: bool = False) -> str:
+    ledger = res.get("error_bar_ledger") or []
+    if not ledger:
+        return ""
+    one_obs = sum(1 for r in ledger if r.get("state") == "one_observation")
+    zero_d = sum(1 for r in ledger if r.get("state") == "zero_dispersion")
+    parts: list[str] = []
+    if one_obs:
+        parts.append(f"{one_obs} group(s) have n=1 (drawn without error bars; dispersion not estimable)."
+                     + (f" 有 {one_obs} 组仅 n=1，未绘制误差线。" if is_cjk else ""))
+    if zero_d:
+        parts.append(f"{zero_d} group(s) have zero dispersion (SD=0; zero-length error interval)."
+                     + (f" 有 {zero_d} 组零离散（SD=0）。" if is_cjk else ""))
+    return " ".join(parts)
+
+
+def _format_corr_caption(res: dict[str, Any], is_cjk: bool = False) -> str:
+    ledger = res.get("pairwise_n_ledger") or {}
+    if not ledger:
+        return ""
+    insuf = len(ledger.get("insufficient_n_pairs") or [])
+    const_p = len(ledger.get("constant_variable_pairs") or [])
+    parts: list[str] = []
+    if insuf:
+        parts.append(f"{insuf} pair(s) omitted (r=null, reason=insufficient_n, pairwise n<3)."
+                     + (f" {insuf} 对变量有效配对 n<3（insufficient_n）。" if is_cjk else ""))
+    if const_p:
+        parts.append(f"{const_p} pair(s) undefined (r=null, reason=constant_variable)."
+                     + (f" {const_p} 对含常量列（constant_variable）。" if is_cjk else ""))
+    return " ".join(parts)
+
+
+def _boxes_collide(b1: tuple[float, float, float, float], b2: tuple[float, float, float, float], tol: float = 1.5) -> bool:
+    return (b1[0] + tol < b2[2] - tol) and (b2[0] + tol < b1[2] - tol) and (b1[1] + tol < b2[3] - tol) and (b2[1] + tol < b1[3] - tol)
+
+
+def _apply_measured_layout(
+    fig: Any,
+    ax: Any,
+    chart: dict[str, Any],
+    ctype: str,
+    basename: str,
+    meta: dict[str, Any],
+    stats_artist: Any = None,
+) -> dict[str, Any]:
+    """Measure title, subtitle, axis labels, ticks, and legend extents to wrap & size layout with zero clipping."""
+    try:
+        from matplotlib.font_manager import FontProperties  # type: ignore
+    except Exception:
+        FontProperties = None  # type: ignore
+
+    dpi = float(fig.dpi)
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+
+    # 1. Wrap overly long legend labels and reposition legend cleanly if crowded or colliding
+    leg = ax.get_legend()
+    legend_wrapped = False
+    top_leg = bool(meta.pop("_top_legend", False))
+    leg_h_pt = 0.0
+    if leg is not None:
+        leg_texts = list(leg.get_texts())
+        orig_labels = [t.get_text() for t in leg_texts]
+        wrapped_labels = []
+        for lb in orig_labels:
+            if _display_width_units(lb) > 32:
+                wrapped_labels.append("\n".join(_wrap_cjk_aware(lb, 30)))
+                legend_wrapped = True
+            else:
+                wrapped_labels.append(lb)
+        if legend_wrapped:
+            for t, wlb in zip(leg_texts, wrapped_labels):
+                t.set_text(wlb)
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        leg_bb = leg.get_window_extent(renderer)
+        ax_bb = ax.get_window_extent(renderer)
+        collides_stats = False
+        if stats_artist is not None:
+            st_bb = stats_artist.get_window_extent(renderer)
+            collides_stats = _boxes_collide((leg_bb.x0, leg_bb.y0, leg_bb.x1, leg_bb.y1), (st_bb.x0, st_bb.y0, st_bb.x1, st_bb.y1))
+        overflows_ax = (leg_bb.width > ax_bb.width * 0.45) or (leg_bb.height > ax_bb.height * 0.45)
+        if top_leg or collides_stats or overflows_ax or legend_wrapped or len(orig_labels) > 4:
+            handles = getattr(leg, "legend_handles", None) or getattr(leg, "legendHandles", None)
+            if handles:
+                leg_title = leg.get_title().get_text() if leg.get_title() else ""
+                max_item_px = max((_measure_text_px(lb, 8.2, dpi, False, renderer, FontProperties(size=8.2) if FontProperties else None)[0] for lb in wrapped_labels), default=60.0) + 60.0
+                avail_px = max(fig.get_figwidth() * dpi * 0.88, max_item_px)
+                if max_item_px > fig.get_figwidth() * dpi * 0.85:
+                    fig.set_figwidth(min(20.0, max(fig.get_figwidth(), (max_item_px + 180.0) / dpi)))
+                    avail_px = fig.get_figwidth() * dpi * 0.88
+                ncol = max(1, min(len(handles), int(avail_px // max(90.0, max_item_px))))
+                leg.remove()
+                leg = ax.legend(
+                    handles, wrapped_labels, frameon=False, fontsize=8.2,
+                    title=leg_title or None, loc="lower center",
+                    bbox_to_anchor=(0.5, 1.02), ncol=ncol,
+                )
+                top_leg = True
+                fig.canvas.draw()
+                renderer = fig.canvas.get_renderer()
+                leg_bb = leg.get_window_extent(renderer)
+                leg_h_pt = (leg_bb.height * 72.0 / dpi) + 6.0
+
+    # 2. Measure and wrap title + optional subtitle with exact non-overlapping point offsets
+    raw_title = str(chart.get("title") or basename).strip()
+    raw_subtitle = str(chart.get("subtitle") or "").strip()
+    fp_title = FontProperties(size=11.0, weight="bold") if FontProperties else None
+    t_w_px, _, measurer = _measure_text_px(raw_title, 11.0, dpi, True, renderer, fp_title)
+    fig_w_px = fig.get_figwidth() * dpi
+    if t_w_px > fig_w_px * 0.90:
+        avg_unit_px = max(1.0, t_w_px / max(1.0, _display_width_units(raw_title)))
+        target_units = max(24.0, (fig_w_px * 0.86) / avg_unit_px)
+        title_lines = _wrap_cjk_aware(raw_title, target_units)
+    else:
+        title_lines = [raw_title]
+    wrapped_title = "\n".join(title_lines)
+    wt_w_px, wt_h_px, _ = _measure_text_px(wrapped_title, 11.0, dpi, True, renderer, fp_title)
+    if wt_w_px > fig.get_figwidth() * dpi * 0.92:
+        fig.set_figwidth(min(20.0, max(fig.get_figwidth(), (wt_w_px + 220.0) / dpi)))
+
+    sub_h_pt = 0.0
+    subtitle_artist = None
+    if raw_subtitle:
+        fp_sub = FontProperties(size=9.0, weight="normal") if FontProperties else None
+        s_w_px, _, _ = _measure_text_px(raw_subtitle, 9.0, dpi, False, renderer, fp_sub)
+        if s_w_px > fig.get_figwidth() * dpi * 0.88:
+            avg_s = max(1.0, s_w_px / max(1.0, _display_width_units(raw_subtitle)))
+            sub_lines = _wrap_cjk_aware(raw_subtitle, max(28.0, (fig.get_figwidth() * dpi * 0.84) / avg_s))
+        else:
+            sub_lines = [raw_subtitle]
+        wrapped_sub = "\n".join(sub_lines)
+        _, sh_px, _ = _measure_text_px(wrapped_sub, 9.0, dpi, False, renderer, fp_sub)
+        sub_h_pt = (sh_px * 72.0 / dpi) + 6.0
+        sub_offset_pt = (leg_h_pt + 6.0) if top_leg else 6.0
+        subtitle_artist = ax.annotate(
+            wrapped_sub, xy=(0.5, 1.0), xycoords="axes fraction",
+            xytext=(0, sub_offset_pt), textcoords="offset points",
+            ha="center", va="bottom", fontsize=9.0, color="#475569", annotation_clip=False,
+        )
+
+    title_pad_pt = (leg_h_pt + 6.0 if top_leg else 0.0) + (sub_h_pt + 6.0 if raw_subtitle else 0.0) + 10.0
+    ax.set_title(wrapped_title, fontsize=11.0, fontweight="bold", pad=title_pad_pt)
+
+    # 3. Measure and wrap overly long axis labels
+    raw_xl = str(chart.get("x_label") or chart.get("x_col") or "").strip()
+    raw_yl = str(chart.get("y_label") or chart.get("y_col") or "").strip()
+    fp_ax = FontProperties(size=9.5) if FontProperties else None
+    xl_w_px, _, _ = _measure_text_px(raw_xl, 9.5, dpi, False, renderer, fp_ax)
+    if xl_w_px > fig.get_figwidth() * dpi * 0.82:
+        avg_x = max(1.0, xl_w_px / max(1.0, _display_width_units(raw_xl)))
+        raw_xl = "\n".join(_wrap_cjk_aware(raw_xl, max(24.0, (fig.get_figwidth() * dpi * 0.78) / avg_x)))
+    yl_w_px, _, _ = _measure_text_px(raw_yl, 9.5, dpi, False, renderer, fp_ax)
+    if yl_w_px > fig.get_figheight() * dpi * 0.78:
+        avg_y = max(1.0, yl_w_px / max(1.0, _display_width_units(raw_yl)))
+        raw_yl = "\n".join(_wrap_cjk_aware(raw_yl, max(20.0, (fig.get_figheight() * dpi * 0.74) / avg_y)))
+    ax.set_xlabel(raw_xl, fontsize=9.5)
+    ax.set_ylabel(raw_yl, fontsize=9.5)
+
+    # Expand figure height if multi-line title + subtitle + top legend require extra vertical room
+    extra_top_in = (title_pad_pt + (wt_h_px * 72.0 / dpi)) / 72.0
+    if extra_top_in > 0.75:
+        fig.set_figheight(min(16.0, max(fig.get_figheight(), fig.get_figheight() + extra_top_in - 0.55)))
+
+    if ctype != "heatmap_corr":
+        ax.grid(axis="y", linestyle="--", alpha=0.25)
+
+    # 4. Tick layout solver with real glyph-extent collision checks
+    if ctype in ("bar_with_error", "point_summary", "box", "violin"):
+        ticks = [t for t in ax.get_xticklabels() if t.get_text()]
+        fig.set_figwidth(max(fig.get_figwidth(), min(20.0, max(6.8, len(ticks) * 0.85))))
+        positions = ax.get_xticks()
+        original = [t.get_text() for t in ticks]
+
+        def _wrap_tick(t: str) -> str:
+            name, sep, count = t.rpartition("\n")
+            if not sep:
+                name, count = t, ""
+            lines = _wrap_cjk_aware(name, 14)
+            return ("\n".join(lines) + sep + count) if len(lines) <= 3 else t
+
+        for angle, wrapped, fs_tick in (
+            (0, False, 8.5), (0, True, 8.5), (30, False, 8.5), (55, False, 8.2),
+            (90, False, 8.0), (90, True, 7.2), (90, False, 6.6), (90, False, 6.2),
+        ):
+            ax.set_xticks(positions)
+            ticks = ax.set_xticklabels([_wrap_tick(t) for t in original] if wrapped else original, fontsize=fs_tick)
+            for label in ticks:
+                label.set_rotation(angle)
+                label.set_ha("right" if angle and angle != 90 else "center")
+                label.set_rotation_mode("default")
+                label.set_va("top")
+            fig.tight_layout(pad=1.08)
+            fig.canvas.draw()
+            rects = [t.get_window_extent(fig.canvas.get_renderer()) for t in ticks]
+            if (
+                rects
+                and all(fig.bbox.contains(*xy) for r in rects for xy in r.get_points())
+                and all(r.y1 < ax.bbox.y0 for r in rects)
+                and ax.bbox.height > fig.bbox.height * 0.32
+                and not any(r.expanded(1.02, 1.0).overlaps(q) for j, r in enumerate(rects) for q in rects[:j])
+            ):
+                meta["tick_layout"] = {
+                    "angle": angle, "wrapped": wrapped, "fontsize": fs_tick,
+                    "checked": len(ticks), "overlap": False,
+                    "clearance_px": round(float(min(ax.bbox.y0 - r.y1 for r in rects)), 2),
+                }
+                break
+        else:
+            raise ValueError("Category labels overlap or extend outside canvas. Split the panel or use approved shorter labels.")
+    else:
+        fig.tight_layout(pad=1.08)
+        fig.canvas.draw()
+        if ctype in ("line", "scatter", "histogram"):
+            xt = [t for t in ax.get_xticklabels() if t.get_visible() and t.get_text().strip()]
+            rects = [t.get_window_extent(fig.canvas.get_renderer()) for t in xt]
+            if any(r.expanded(1.02, 1.0).overlaps(q) for j, r in enumerate(rects) for q in rects[:j]):
+                for label in xt:
+                    label.set_rotation(35)
+                    label.set_ha("right")
+                fig.tight_layout(pad=1.08)
+                fig.canvas.draw()
+
+    # 5. Dynamic canvas-fit pass so tightbbox sits comfortably inside fig.bbox before saving
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    tb = fig.get_tightbbox(renderer)
+    if tb is not None:
+        over_w = max(0.0, tb.x1 - fig.bbox.x1) + max(0.0, fig.bbox.x0 - tb.x0)
+        over_h = max(0.0, tb.y1 - fig.bbox.y1) + max(0.0, fig.bbox.y0 - tb.y0)
+        if over_w > 4.0 or over_h > 4.0:
+            new_w = min(20.0, fig.get_figwidth() + (over_w + 24.0) / dpi)
+            new_h = min(16.0, fig.get_figheight() + (over_h + 24.0) / dpi)
+            fig.set_size_inches(new_w, new_h, forward=True)
+            try:
+                fig.tight_layout(pad=1.08)
+            except Exception:
+                pass
+            fig.canvas.draw()
+
+    return {
+        "measurer": measurer,
+        "title_lines": len(title_lines),
+        "has_subtitle": bool(raw_subtitle),
+        "legend_wrapped": legend_wrapped,
+        "top_legend": top_leg,
+        "subtitle_artist": subtitle_artist,
+        "stats_artist": stats_artist,
+    }
+
+
+def _audit_rendered_figure(
+    fig: Any,
+    ax: Any,
+    png_p: pathlib.Path,
+    svg_p: pathlib.Path,
+    layout_info: dict[str, Any],
+) -> dict[str, Any]:
+    """Post-render audit: text-box collision check, SVG XML integrity, and exported PNG border ink audit."""
+    renderer = fig.canvas.get_renderer()
+    named_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+
+    def _add_box(name: str, artist: Any) -> None:
+        if artist is None:
+            return
+        try:
+            if hasattr(artist, "get_visible") and not artist.get_visible():
+                return
+            if hasattr(artist, "get_text") and not str(artist.get_text() or "").strip():
+                return
+            bb = artist.get_window_extent(renderer)
+            if bb is not None and bb.width > 0 and bb.height > 0:
+                named_boxes.append((name, (float(bb.x0), float(bb.y0), float(bb.x1), float(bb.y1))))
+        except Exception:
+            pass
+
+    _add_box("title", ax.title)
+    _add_box("subtitle", layout_info.get("subtitle_artist"))
+    _add_box("xlabel", ax.xaxis.label)
+    _add_box("ylabel", ax.yaxis.label)
+    _add_box("legend", ax.get_legend())
+    _add_box("stats_box", layout_info.get("stats_artist"))
+
+    xt_boxes = []
+    for idx, t in enumerate(ax.get_xticklabels()):
+        if t.get_visible() and t.get_text().strip():
+            bb = t.get_window_extent(renderer)
+            if bb.width > 0 and bb.height > 0:
+                xt_boxes.append((f"xtick_{idx}", (float(bb.x0), float(bb.y0), float(bb.x1), float(bb.y1))))
+    yt_boxes = []
+    for idx, t in enumerate(ax.get_yticklabels()):
+        if t.get_visible() and t.get_text().strip():
+            bb = t.get_window_extent(renderer)
+            if bb.width > 0 and bb.height > 0:
+                yt_boxes.append((f"ytick_{idx}", (float(bb.x0), float(bb.y0), float(bb.x1), float(bb.y1))))
+
+    collision_pairs: list[list[str]] = []
+    for i in range(len(named_boxes)):
+        n1, b1 = named_boxes[i]
+        for j in range(i + 1, len(named_boxes)):
+            n2, b2 = named_boxes[j]
+            if _boxes_collide(b1, b2, tol=1.5):
+                collision_pairs.append([n1, n2])
+    for i in range(len(xt_boxes)):
+        for j in range(i + 1, len(xt_boxes)):
+            if _boxes_collide(xt_boxes[i][1], xt_boxes[j][1], tol=1.0):
+                collision_pairs.append([xt_boxes[i][0], xt_boxes[j][0]])
+    for i in range(len(yt_boxes)):
+        for j in range(i + 1, len(yt_boxes)):
+            if _boxes_collide(yt_boxes[i][1], yt_boxes[j][1], tol=1.0):
+                collision_pairs.append([yt_boxes[i][0], yt_boxes[j][0]])
+    for nm, b1 in named_boxes:
+        if nm == "xlabel":
+            for tn, tb in xt_boxes:
+                if _boxes_collide(b1, tb, tol=1.5):
+                    collision_pairs.append([nm, tn])
+        elif nm == "ylabel":
+            for tn, tb in yt_boxes:
+                if _boxes_collide(b1, tb, tol=1.5):
+                    collision_pairs.append([nm, tn])
+
+    svg_valid = False
+    if svg_p.is_file():
+        try:
+            root = ET.fromstring(svg_p.read_text(encoding="utf-8"))
+            vb = str(root.get("viewBox") or "").split()
+            svg_valid = (len(vb) == 4 and all(math.isfinite(float(v)) for v in vb) and float(vb[2]) > 0 and float(vb[3]) > 0)
+        except Exception:
+            svg_valid = False
+
+    border_ink = 0
+    off_canvas_ink = 0
+    margins_px = {"left": 0, "top": 0, "right": 0, "bottom": 0}
+    canvas_size_px = [0, 0]
+    min_margin_px = 0
+    pil_checked = False
+    pil = try_import_optional("PIL.Image")
+    if pil is not None and png_p.is_file():
+        try:
+            from PIL import Image, ImageChops  # type: ignore
+            with Image.open(png_p) as im_raw:
+                rgba = im_raw.convert("RGBA")
+                w, h = rgba.size
+                canvas_size_px = [w, h]
+                px = rgba.load()
+                def _is_ink(c: tuple[int, int, int, int]) -> bool:
+                    return c[3] > 0 and (255 - c[0] > 12 or 255 - c[1] > 12 or 255 - c[2] > 12)
+                for x in range(w):
+                    if _is_ink(px[x, 0]):
+                        border_ink += 1
+                    if h > 1 and _is_ink(px[x, h - 1]):
+                        border_ink += 1
+                for y in range(1, max(1, h - 1)):
+                    if _is_ink(px[0, y]):
+                        border_ink += 1
+                    if w > 1 and _is_ink(px[w - 1, y]):
+                        border_ink += 1
+                bg = Image.new("RGB", (w, h), (255, 255, 255))
+                diff = ImageChops.difference(rgba.convert("RGB"), bg).convert("L")
+                mask = diff.point(lambda v: 255 if v > 12 else 0)
+                bb = mask.getbbox()
+                if bb is not None:
+                    margins_px = {"left": int(bb[0]), "top": int(bb[1]), "right": int(w - bb[2]), "bottom": int(h - bb[3])}
+                    min_margin_px = min(margins_px.values())
+                off_canvas_ink = border_ink
+                pil_checked = True
+        except Exception:
+            pass
+
+    return {
+        "measurer": layout_info.get("measurer", "matplotlib_renderer"),
+        "passed": bool(border_ink == 0 and off_canvas_ink == 0 and len(collision_pairs) == 0 and svg_valid),
+        "off_canvas_ink_pixels": off_canvas_ink,
+        "border_ink_pixels": border_ink,
+        "label_collisions": len(collision_pairs),
+        "collision_pairs": collision_pairs[:10],
+        "min_margin_px": min_margin_px,
+        "margins_px": margins_px,
+        "canvas_size_px": canvas_size_px,
+        "pil_border_audited": pil_checked,
+        "title_lines": layout_info.get("title_lines", 1),
+        "has_subtitle": layout_info.get("has_subtitle", False),
+        "legend_wrapped": layout_info.get("legend_wrapped", False),
+        "svg_valid": svg_valid,
+    }
+
+
 def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir: pathlib.Path) -> dict[str, Any]:
     basename = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(chart.get("basename") or chart.get("chart_id") or "figure"))
     svg_p = output_dir / f"{basename}.svg"
@@ -963,32 +1507,23 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
     pdf_p = output_dir / f"{basename}.pdf"
 
     fig=None
-    meta={}
+    meta: dict[str, Any] = {}
+    stats_artist = None
     def fail(msg):return {"exported":[],"plotted_points":0,"backend":"failed","error":msg}
     kind=chart.get("chart_type","")
-    required={"line":["x_col","y_col"],"scatter":["x_col","y_col"],"box":["y_col"],"violin":["y_col"],"bar_with_error":["y_col"]}
+    edef_req = _resolve_error_mode(chart)
+    required={"line":["x_col","y_col"],"scatter":["x_col","y_col"],"box":["y_col"],"violin":["y_col"],"bar_with_error":["y_col"],"point_summary":["y_col"]}
     if kind not in VALID_CHART_TYPES or kind=="passthrough":return fail("Unsupported chart")
     if any(not chart.get(k) for k in required.get(kind,[])):return fail("Missing axis mapping")
     if not rows or any(chart.get(k) and chart[k] not in rows[0] for k in ["x_col","y_col","group_col"]):
         return fail("Missing input column or empty table")
-    markers = chart.get("missing_tokens_by_column")
-    if markers:
-        if not isinstance(markers, dict) or any(c not in rows[0] or not isinstance(v, list) for c, v in markers.items()):
-            return fail("missing_tokens_by_column must map source columns to lists")
-        rows = _mask_missing(rows, markers)
-        group = chart.get("group_col")
-        if group and markers.get(group):
-            # A masked grouping key cannot define a separate experimental group.
-            rows = [r for r in rows if r.get(group) is not None and str(r[group]).strip()]
-            if not rows:
-                return fail("No valid grouping keys after applying declared missing codes")
     if kind=="histogram" and (chart.get("group_col") or bool(chart.get("x_col"))==bool(chart.get("y_col"))):
         return fail("Supply one histogram variable. Split grouped data into separate panels.")
-    if kind not in ("bar_with_error","line","box","violin") and chart.get("error_bar_definition","none")!="none":
-        return fail("Error bars supported for bar_with_error, line (with replicates), box/violin (iqr)")
-    if kind in ("box","violin") and chart.get("error_bar_definition","none") not in ("none","iqr"):
+    if kind not in ("bar_with_error","point_summary","line","box","violin") and edef_req!="none":
+        return fail("Error bars supported for bar_with_error, point_summary, line (with replicates), box/violin (iqr)")
+    if kind in ("box","violin") and edef_req not in ("none","iqr"):
         return fail("Box/violin charts only accept error_bar_definition='iqr' or 'none'")
-
+    
     mpl = try_import_optional("matplotlib")
     if mpl is None:
         if chart.get("group_col") or chart.get("chart_type") not in ("scatter","histogram"):
@@ -1007,8 +1542,8 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
         ctype = str(chart.get("chart_type") or "scatter").lower()
         xcol, ycol, gcol = str(chart.get("x_col") or ""), str(chart.get("y_col") or ""), str(chart.get("group_col") or "")
         from matplotlib import font_manager
-        tags="".join(str(chart.get(k) or "") for k in ("title","x_label","y_label"))+xcol+ycol+gcol+"".join(str(v) for v in chart.get("columns",[]))
-        for fld in {gcol, xcol if ctype in ("bar_with_error","box","violin","line") else ""}:
+        tags="".join(str(chart.get(k) or "") for k in ("title","subtitle","x_label","y_label"))+xcol+ycol+gcol+"".join(str(v) for v in chart.get("columns",[]))
+        for fld in {gcol, xcol if ctype in ("bar_with_error","point_summary","box","violin","line") else ""}:
             if fld and fld in rows[0]:tags+="".join({str(r.get(fld,"")) for r in rows})
         if re.search(r"[\u3400-\u9fff]",tags):
             names={f.name for f in font_manager.fontManager.ttflist}
@@ -1081,8 +1616,8 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
             if stat_notes and len(stat_notes) <= 3:
                 st_loc = _pick_clear_corner(all_xs, all_ys, xl_c, yl_c, ("upper left", "upper right", "lower right", "lower left"))
                 tx, ty, ha, va = {"upper left": (0.02, 0.97, "left", "top"), "upper right": (0.98, 0.97, "right", "top"), "lower left": (0.02, 0.04, "left", "bottom"), "lower right": (0.98, 0.04, "right", "bottom")}[st_loc]
-                ax.text(tx, ty, "\n".join(stat_notes), transform=ax.transAxes, va=va, ha=ha, fontsize=7.5,
-                        bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "edgecolor": "#CBD5E1", "alpha": 0.9})
+                stats_artist = ax.text(tx, ty, "\n".join(stat_notes), transform=ax.transAxes, va=va, ha=ha, fontsize=7.5,
+                                       bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "edgecolor": "#CBD5E1", "alpha": 0.9})
             if len(by_g) > 1:
                 leg_loc = _pick_clear_corner(all_xs, all_ys, xl_c, yl_c, ("lower right", "upper right", "lower left", "upper left"), exclude=st_loc)
                 ax.legend(frameon=False, fontsize=8.5, loc=leg_loc)
@@ -1093,7 +1628,7 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
                 xs_set, gs_set = [], []
                 for r in rows:
                     yv = _to_float(r.get(ycol))
-                    xv_s, gv_s = (str(r[c]).strip() if r.get(c) is not None else "" for c in (xcol, gcol))
+                    xv_s, gv_s = str(r.get(xcol, "")).strip(), str(r.get(gcol, "")).strip()
                     if yv is not None and xv_s and gv_s:
                         by_xg.setdefault((xv_s, gv_s), []).append(yv)
                         if xv_s not in xs_set: xs_set.append(xv_s)
@@ -1128,7 +1663,14 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
                 else:
                     ax.legend(frameon=False, fontsize=8.5, title=gcol)
             else:
-                by_g_v, labels, plotted = _group_samples(rows, chart, gcol or xcol, ycol)
+                by_g_v: dict[str, list[float]] = {}
+                for r in rows:
+                    yv = _to_float(r.get(ycol))
+                    if yv is not None:
+                        g = str(r.get(gcol or xcol, "All")) if (gcol or xcol) else "All"
+                        by_g_v.setdefault(g, []).append(yv)
+                labels = _resolve_group_order(chart, list(by_g_v.keys()))
+                plotted = sum(len(by_g_v[k]) for k in labels)
                 data = [by_g_v[k] for k in labels]
                 meta["plot_data"] = []
                 for k in labels:
@@ -1180,16 +1722,21 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
                     meta["group_stats"] = gstats
                     if chart.get("annotate_stats", True) and 2 <= len(labels) <= 4 and all_bv:
                         _draw_sig_brackets(ax, labels, gstats, max(all_bv), min(all_bv), zero_base=False, x_pos=[float(j) for j in range(1, len(labels) + 1)])
-        elif ctype == "bar_with_error" and ycol:
-            edef = str(chart.get("error_bar_definition") or "none").lower()
-            if edef not in VALID_ERROR_DEFS: raise ValueError("Undefined uncertainty measure")
+        elif ctype in ("bar_with_error", "point_summary") and ycol:
+            edef = edef_req
+            if edef not in VALID_ERROR_DEFS:
+                raise ValueError("Undefined uncertainty measure")
+            is_bar = (ctype == "bar_with_error")
             grouped_2way = bool(xcol and gcol and xcol != gcol)
+            miss_toks = (chart.get("missing_tokens_by_column") or {}).get(ycol)
+            meta["plot_data"] = []
+            meta["error_bar_ledger"] = []
             if grouped_2way:
                 by_xg_b: dict[tuple[str, str], list[float]] = {}
                 present_xg: dict[tuple[str, str], int] = {}
                 xs_set, gs_set = [], []
                 for r in rows:
-                    xv_s, gv_s = (str(r[c]).strip() if r.get(c) is not None else "" for c in (xcol, gcol))
+                    xv_s, gv_s = str(r.get(xcol, "") or "").strip(), str(r.get(gcol, "") or "").strip()
                     if not xv_s or not gv_s:
                         continue
                     key = (xv_s, gv_s)
@@ -1198,7 +1745,7 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
                         xs_set.append(xv_s)
                     if gv_s not in gs_set:
                         gs_set.append(gv_s)
-                    yv = _to_float(r.get(ycol))
+                    yv = _parse_value(r.get(ycol), miss_toks)
                     if yv is not None:
                         by_xg_b.setdefault(key, []).append(yv)
                         plotted += 1
@@ -1211,12 +1758,14 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
                 g_labels = _order_axis(gs_set, chart.get("group_order"), 1)
                 width = 0.78 / max(1, len(g_labels))
                 total_combos = len(x_labels) * len(g_labels)
-                meta["plot_data"] = []
-                ax.axhline(0, color="#45556A", linewidth=0.9)
-                ax.set_axisbelow(True)
+                if is_bar:
+                    ax.axhline(0, color="#45556A", linewidth=0.9)
+                    ax.set_axisbelow(True)
                 for gi, gl in enumerate(g_labels):
                     offset = (gi - (len(g_labels) - 1) / 2.0) * width
-                    xs_pos, bar_vals, bar_errs = [], [], []
+                    xs_pos, centers = [], []
+                    e_xs, e_ys, e_vals = [], [], []
+                    col_c = OKABE_ITO[gi % len(OKABE_ITO)]
                     for xi, xl in enumerate(x_labels):
                         vs = by_xg_b.get((xl, gl), [])
                         if not vs:
@@ -1225,34 +1774,40 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
                                 "x": xl, "group": gl, "n": 0, "source_rows": src_cnt,
                                 "reason": "no_valid_value" if src_cnt else "unobserved",
                             })
-                            if total_combos <= 36:
-                                ax.annotate("NA", (xi + offset, 0), xytext=(0, 3), textcoords="offset points",
-                                            ha="center", va="bottom", fontsize=7, color="#475569", annotation_clip=False)
-                            else:
-                                meta["gap_labels_omitted"] = True
+                            if is_bar:
+                                if total_combos <= 36:
+                                    ax.annotate("NA", (xi + offset, 0), xytext=(0, 3), textcoords="offset points",
+                                                ha="center", va="bottom", fontsize=7, color="#475569", annotation_clip=False)
+                                else:
+                                    meta["gap_labels_omitted"] = True
                             continue
-                        if len(vs) == 1 and edef != "none":
-                            raise ValueError(f"{xl}/{gl}: n=1 cannot estimate uncertainty. Display raw values.")
-                        m_v = statistics.median(vs) if edef == "iqr" else statistics.fmean(vs)
-                        sd_v = statistics.stdev(vs) if len(vs) > 1 else 0.0
-                        if edef == "iqr":
-                            q1, q2, q3 = statistics.quantiles(vs, n=4, method="inclusive")
-                            e_v: Any = [q2 - q1, q3 - q2]
-                        elif edef == "se": e_v = sd_v / math.sqrt(len(vs))
-                        elif edef == "ci95": e_v = _t_crit_95(len(vs) - 1) * sd_v / math.sqrt(len(vs))
-                        elif edef == "none": e_v = 0.0
-                        else: e_v = sd_v
+                        es = _compute_error_summary(vs, edef)
                         xs_pos.append(xi + offset)
-                        bar_vals.append(m_v)
-                        bar_errs.append(e_v)
+                        centers.append(es["estimate"])
+                        if es["state"] in ("drawn", "zero_dispersion") and es["error"] is not None:
+                            e_xs.append(xi + offset)
+                            e_ys.append(es["estimate"])
+                            e_vals.append(es["error"])
                         if chart.get("show_points"):
                             ax.scatter([xi + offset + (width * 0.35) * ((z * 0.618034) % 1 - 0.5) for z in range(len(vs))],
                                        sorted(vs), s=14, marker=MARKERS[gi % len(MARKERS)], facecolor="white",
                                        edgecolor="#1b2736", linewidth=0.6, zorder=4)
-                        meta["plot_data"].append({"x": xl, "group": gl, "n": len(vs), "estimate": m_v, "error": e_v, "definition": edef})
-                    yerr_arg = list(zip(*bar_errs)) if (edef == "iqr" and bar_errs) else (bar_errs if edef != "none" else None)
-                    ax.bar(xs_pos, bar_vals, width=width * 0.9, yerr=yerr_arg, capsize=3, color=OKABE_ITO[gi % len(OKABE_ITO)],
-                           hatch=HATCHES[gi % len(HATCHES)], edgecolor="#0F172A", linewidth=0.75, label=gl)
+                        meta["plot_data"].append({"x": xl, "group": gl, **es})
+                        if edef != "none":
+                            meta["error_bar_ledger"].append({
+                                "x": xl, "group": gl, "n": es["n"], "mean": es["mean"],
+                                "err_low": es["err_low"], "err_high": es["err_high"],
+                                "error_mode": edef, "state": es["state"], "note": es["note"],
+                            })
+                    if is_bar:
+                        ax.bar(xs_pos, centers, width=width * 0.9, color=col_c,
+                               hatch=HATCHES[gi % len(HATCHES)], edgecolor="#0F172A", linewidth=0.75, label=gl)
+                    elif xs_pos:
+                        ax.scatter(xs_pos, centers, s=46, color=col_c, marker=MARKERS[gi % len(MARKERS)],
+                                   edgecolor="#0F172A", linewidth=0.8, zorder=5, label=gl)
+                    if e_xs:
+                        yerr_arg = list(zip(*e_vals)) if edef == "iqr" else e_vals
+                        ax.errorbar(e_xs, e_ys, yerr=yerr_arg, fmt="none", ecolor="#0F172A", elinewidth=1.15, capsize=3.0, zorder=4)
                 ax.set_xticks(range(len(x_labels)))
                 ax.set_xticklabels([f"{xl}\n(n={sum(len(by_xg_b.get((xl, g), [])) for g in g_labels)})" for xl in x_labels], fontsize=8.5)
                 if len(g_labels) > 3 or len(x_labels) > 6:
@@ -1260,61 +1815,79 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
                     meta["_top_legend"] = True
                 else:
                     ax.legend(frameon=False, fontsize=8.5, title=gcol)
-                low, high = ax.get_ylim()
-                ax.set_ylim(min(0, low), max(0, high))
+                if is_bar:
+                    low, high = ax.get_ylim()
+                    ax.set_ylim(min(0, low), max(0, high))
             else:
-                by_g_v, labels, plotted = _group_samples(rows, chart, gcol or xcol, ycol)
-                means = [statistics.fmean(by_g_v[k]) for k in labels]
-                errs = []
-                for k in labels:
+                by_g_v = {}
+                for r in rows:
+                    yv = _parse_value(r.get(ycol), miss_toks)
+                    if yv is not None:
+                        g = str(r.get(gcol or xcol, "All")) if (gcol or xcol) else "All"
+                        by_g_v.setdefault(g, []).append(yv)
+                labels = _resolve_group_order(chart, list(by_g_v.keys()))
+                plotted = sum(len(by_g_v[k]) for k in labels)
+                centers = []
+                e_xs, e_ys, e_vals = [], [], []
+                for idx_k, k in enumerate(labels):
                     vs = by_g_v[k]
-                    if len(vs)==1 and edef!="none":raise ValueError(f"{k}: n=1 cannot estimate uncertainty. Display raw values.")
-                    if edef=="iqr":
-                        q1,q2,q3=statistics.quantiles(vs,n=4,method="inclusive")
-                        means[len(errs)]=q2
-                        errs.append([q2-q1,q3-q2])
-                        continue
-                    sd = statistics.stdev(vs) if len(vs) > 1 else 0.0
-                    if edef == "se":
-                        errs.append(sd / math.sqrt(len(vs)))
-                    elif edef == "ci95":
-                        errs.append(_t_crit_95(len(vs) - 1) * sd / math.sqrt(len(vs)) if len(vs) > 1 else 0.0)
-                    elif edef == "none":
-                        errs.append(0.0)
-                    else:
-                        errs.append(sd)
-                meta["plot_data"]=[dict(group=k,n=len(by_g_v[k]),estimate=v,error=e,center="median" if edef=="iqr" else "mean",definition=edef)
-                                    for k,v,e in zip(labels,means,errs)]
-                if edef=="iqr":errs=list(zip(*errs))
-                ax.axhline(0,color="#45556A",linewidth=0.9)
-                ax.set_axisbelow(True)
+                    es = _compute_error_summary(vs, edef)
+                    centers.append(es["estimate"])
+                    if es["state"] in ("drawn", "zero_dispersion") and es["error"] is not None:
+                        e_xs.append(idx_k)
+                        e_ys.append(es["estimate"])
+                        e_vals.append(es["error"])
+                    meta["plot_data"].append({
+                        "group": k, "center": "median" if edef == "iqr" else "mean", **es,
+                    })
+                    if edef != "none":
+                        meta["error_bar_ledger"].append({
+                            "group": k, "n": es["n"], "mean": es["mean"],
+                            "err_low": es["err_low"], "err_high": es["err_high"],
+                            "error_mode": edef, "state": es["state"], "note": es["note"],
+                        })
                 xs_idx = list(range(len(labels)))
-                ax.bar(xs_idx, means, yerr=errs if edef != "none" else None, capsize=4, color=[OKABE_ITO[i % len(OKABE_ITO)] for i in xs_idx], edgecolor="#0F172A", linewidth=0.8)
+                if is_bar:
+                    ax.axhline(0, color="#45556A", linewidth=0.9)
+                    ax.set_axisbelow(True)
+                    ax.bar(xs_idx, centers, color=[OKABE_ITO[i % len(OKABE_ITO)] for i in xs_idx], edgecolor="#0F172A", linewidth=0.8)
+                else:
+                    for i, cx in enumerate(xs_idx):
+                        ax.scatter([cx], [centers[i]], s=54, color=OKABE_ITO[i % len(OKABE_ITO)],
+                                   marker=MARKERS[i % len(MARKERS)], edgecolor="#0F172A", linewidth=0.85, zorder=5)
+                if e_xs:
+                    yerr_arg = list(zip(*e_vals)) if edef == "iqr" else e_vals
+                    ax.errorbar(e_xs, e_ys, yerr=yerr_arg, fmt="none", ecolor="#0F172A", elinewidth=1.2, capsize=4.0, zorder=4)
                 ax.set_xticks(xs_idx)
                 ax.set_xticklabels([f"{k}\n(n={len(by_g_v[k])})" for k in labels], fontsize=8.5)
                 if chart.get("show_points"):
-                    for j,k in enumerate(labels):
-                        vs=sorted(by_g_v[k])
-                        ax.scatter([j+0.24*((z*0.618034)%1-0.5) for z in range(len(vs))],vs,s=18,facecolor="white",edgecolor="#1b2736",linewidth=.8,zorder=4)
+                    for j, k in enumerate(labels):
+                        vs = sorted(by_g_v[k])
+                        ax.scatter([j + 0.24 * ((z * 0.618034) % 1 - 0.5) for z in range(len(vs))], vs, s=18, facecolor="white", edgecolor="#1b2736", linewidth=0.8, zorder=4)
                 low, high = ax.get_ylim()
-                ax.set_ylim(min(0, low), max(0, high))
+                if is_bar:
+                    ax.set_ylim(min(0, low), max(0, high))
                 gstats = _compute_group_omnibus_and_posthoc(labels, by_g_v)
                 if gstats:
                     meta["group_stats"] = gstats
                     if chart.get("annotate_stats", True) and 2 <= len(labels) <= 4:
-                        e_hi_l = [e[1] if isinstance(e, list) else float(e) for e in [pd["error"] for pd in meta["plot_data"]]]
-                        d_max = max(m + eh for m, eh in zip(means, e_hi_l)) if means else high
-                        _draw_sig_brackets(ax, labels, gstats, d_max, min(0.0, low), zero_base=True, x_pos=[float(i) for i in xs_idx])
+                        hi_vals = [pd["err_high"] if pd["err_high"] is not None else pd["estimate"] for pd in meta["plot_data"]]
+                        d_max = max(hi_vals) if hi_vals else high
+                        lo_vals = [pd["err_low"] if pd["err_low"] is not None else pd["estimate"] for pd in meta["plot_data"]]
+                        d_min = min(0.0, low) if is_bar else min(lo_vals, default=low)
+                        _draw_sig_brackets(ax, labels, gstats, d_max, d_min, zero_base=is_bar, x_pos=[float(i) for i in xs_idx])
         elif ctype == "line" and xcol and ycol:
             curves: dict[str, dict[float, list[float | None]]] = {}
             meta["plot_data"] = []
-            edef = str(chart.get("error_bar_definition") or "none").lower()
+            meta["error_bar_ledger"] = []
+            edef = edef_req
+            miss_toks = (chart.get("missing_tokens_by_column") or {}).get(ycol)
             has_num_x = any(_to_float(row.get(xcol)) is not None for row in rows)
             x_tick_labels: list[str] = []
             x_label_map: dict[float, str] = {}
             if has_num_x:
                 for row in rows:
-                    x, y = _to_float(row.get(xcol)), _to_float(row.get(ycol))
+                    x, y = _to_float(row.get(xcol)), _parse_value(row.get(ycol), miss_toks)
                     if x is None:
                         continue
                     group = str(row[gcol]) if gcol and row[gcol] not in (None, "") else ("(missing)" if gcol else "All")
@@ -1331,11 +1904,12 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
                     if not xr or xr not in x_idx_m:
                         continue
                     group = str(row[gcol]) if gcol and row[gcol] not in (None, "") else ("(missing)" if gcol else "All")
-                    curves.setdefault(group, {}).setdefault(x_idx_m[xr], []).append(_to_float(row.get(ycol)))
+                    curves.setdefault(group, {}).setdefault(x_idx_m[xr], []).append(_parse_value(row.get(ycol), miss_toks))
             all_lx, all_ly = [], []
             for i, (group, buckets) in enumerate(sorted(curves.items())):
                 pts = []
                 band_lo, band_hi, band_x = [], [], []
+                bar_ex, bar_ey, bar_elo, bar_ehi = [], [], [], []
                 valid_band = 0
                 grp_n = 0
                 for x, raw in sorted(buckets.items()):
@@ -1343,17 +1917,29 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
                     grp_n += len(vs)
                     if len(vs) > 1 and chart.get("replicates") not in ("mean", "median"):
                         raise ValueError(f"Repeated x={x_label_map.get(x, x)} in {group}. Set replicates to mean/median or group by trajectory.")
-                    y = (statistics.median(vs) if chart.get("replicates") == "median" else statistics.fmean(vs)) if vs else None
+                    y = None
                     lo_b = hi_b = None
-                    if y is not None and edef != "none" and len(vs) >= 2:
-                        if edef == "iqr":
-                            q1, _, q3 = statistics.quantiles(vs, n=4, method="inclusive")
-                            lo_b, hi_b = q1, q3
-                        else:
-                            sd_v = statistics.stdev(vs)
-                            delta = sd_v if edef == "sd" else (sd_v / math.sqrt(len(vs)) if edef == "se" else _t_crit_95(len(vs) - 1) * sd_v / math.sqrt(len(vs)))
-                            lo_b, hi_b = y - delta, y + delta
-                    meta["plot_data"].append(dict(group=group, x=x_label_map.get(x, x), y=y, n=len(vs), missing=len(raw) - len(vs), ribbon_lo=lo_b, ribbon_hi=hi_b))
+                    es: dict[str, Any] | None = None
+                    if vs:
+                        es = _compute_error_summary(vs, edef)
+                        y = statistics.median(vs) if (chart.get("replicates") == "median" or edef == "iqr") else es["mean"]
+                        if edef != "none" and es["state"] in ("drawn", "zero_dispersion") and es["err_low"] is not None and es["err_high"] is not None:
+                            lo_b, hi_b = es["err_low"], es["err_high"]
+                            bar_ex.append(x); bar_ey.append(y); bar_elo.append(max(0.0, y - lo_b)); bar_ehi.append(max(0.0, hi_b - y))
+                        if edef != "none":
+                            meta["error_bar_ledger"].append({
+                                "group": group, "x": x_label_map.get(x, x), "n": es["n"], "mean": es["mean"],
+                                "err_low": es["err_low"], "err_high": es["err_high"],
+                                "error_mode": edef, "state": es["state"], "note": es["note"],
+                            })
+                    meta["plot_data"].append({
+                        "group": group, "x": x_label_map.get(x, x), "y": y,
+                        "mean": es["mean"] if es else None, "n": len(vs), "missing": len(raw) - len(vs),
+                        "ribbon_lo": lo_b, "ribbon_hi": hi_b,
+                        "err_low": lo_b, "err_high": hi_b,
+                        "error_mode": edef, "state": es["state"] if es else "empty",
+                        "note": es["note"] if es else "no valid observations",
+                    })
                     plotted += int(y is not None)
                     pts.append((x, y if y is not None else math.nan))
                     if y is not None:
@@ -1367,8 +1953,10 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
                 lbl_g = f"{group} (n={grp_n})" if (gcol and grp_n > 0) else group
                 ax.plot(*zip(*pts), label=lbl_g, linewidth=1.8, markersize=5.2, color=col_c,
                         linestyle=["-", "--", "-.", ":"][i % 4], marker=MARKERS[i % len(MARKERS)], markeredgecolor="white", markeredgewidth=0.5)
-                if valid_band >= 2:
+                if valid_band >= 2 and chart.get("error_style") != "bars":
                     ax.fill_between(band_x, band_lo, band_hi, color=col_c, alpha=0.16, linewidth=0)
+                if bar_ex and (chart.get("error_style") == "bars" or valid_band == 1):
+                    ax.errorbar(bar_ex, bar_ey, yerr=[bar_elo, bar_ehi], fmt="none", ecolor=col_c, elinewidth=1.1, capsize=3.0, zorder=4)
             if x_tick_labels:
                 step = max(1, math.ceil(len(x_tick_labels) / 14))
                 tpos = list(range(0, len(x_tick_labels), step))
@@ -1382,48 +1970,99 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
                 leg_loc = _pick_clear_corner(all_lx, all_ly, ax.get_xlim(), ax.get_ylim(), ("lower right", "upper left", "upper right", "lower left"))
                 ax.legend(frameon=False, fontsize=8.5, loc=leg_loc)
         elif ctype == "heatmap_corr":
-            num_cols = list(chart.get("columns") or [
-                c for c in rows[0] if not _ID_NAME_RE.match(c.strip())
-                and sum(_to_float(r.get(c)) is not None for r in rows) >= max(2, len(rows) * 0.8)
-            ][:18])
+            miss_map = chart.get("missing_tokens_by_column") if isinstance(chart.get("missing_tokens_by_column"), dict) else {}
+            num_cols = [c for c in (list(rows[0].keys()) if rows else []) if (not _ID_NAME_RE.match(c.strip())) and sum(1 for r in rows if _parse_value(r.get(c), miss_map.get(c)) is not None) >= max(2, len(rows) * 0.8)][:18]
+            if chart.get("columns"):
+                num_cols = list(chart["columns"])
             if not 2 <= len(num_cols) <= 18 or len(set(num_cols)) != len(num_cols) or set(num_cols) - set(rows[0]):
                 raise ValueError("Choose 2 to 18 different numeric variables")
-            counts = []
+            counts: list[list[int]] = []
+            reason_mat: list[list[str]] = []
+            col_vals_cache = {c: [_parse_value(r.get(c), miss_map.get(c)) for r in rows] for c in num_cols}
+            col_valid_n = {c: sum(1 for v in col_vals_cache[c] if v is not None) for c in num_cols}
+            col_const = {c: (len({v for v in col_vals_cache[c] if v is not None}) <= 1 and col_valid_n[c] >= 2) for c in num_cols}
             n_v = len(num_cols)
             f_sz = 7.5 if n_v <= 10 else (6.3 if n_v <= 14 else 5.5)
             fig.set_size_inches(max(6.8, 1.9 + n_v * 0.76), max(5.8, 1.8 + n_v * 0.66))
-            mat = []
-            pair_rows = []
-            values = {c: [_to_float(r.get(c)) for r in rows] for c in num_cols}
+            mat: list[list[float]] = []
+            pair_rows: list[dict[str, Any]] = []
             for idx_i, c1 in enumerate(num_cols):
-                row_c = []
+                row_c: list[float] = []
                 counts.append([])
+                reason_mat.append([])
+                v1_list = col_vals_cache[c1]
                 for idx_j, c2 in enumerate(num_cols):
-                    if idx_j < idx_i:
-                        counts[-1].append(counts[idx_j][idx_i])
-                        row_c.append(mat[idx_j][idx_i])
-                        continue
-                    pairs = [(a, b) for a, b in zip(values[c1], values[c2]) if a is not None and b is not None]
-                    counts[-1].append(len(pairs))
-                    if len(pairs) > 2:
+                    v2_list = col_vals_cache[c2]
+                    pairs = [(a, b) for a, b in zip(v1_list, v2_list) if a is not None and b is not None]
+                    pair_n = len(pairs)
+                    counts[-1].append(pair_n)
+                    const_pair: list[str] = []
+                    if pair_n < 3:
+                        r_num = math.nan
+                        pair_status = "not_computable"
+                        pair_reason = "insufficient_n"
+                    else:
                         xs, ys = [p[0] for p in pairs], [p[1] for p in pairs]
                         mx, my = statistics.fmean(xs), statistics.fmean(ys)
-                        num = sum((a - mx) * (b - my) for a, b in pairs)
-                        den = math.sqrt(sum((a - mx) ** 2 for a in xs) * sum((b - my) ** 2 for b in ys))
-                        row_c.append(num / den if den > 0 else math.nan)
-                    else:
-                        row_c.append(math.nan)
+                        sxx = sum((a - mx) ** 2 for a in xs)
+                        syy = sum((b - my) ** 2 for b in ys)
+                        if sxx <= 0.0:
+                            const_pair.append(c1)
+                        if syy <= 0.0 and c2 not in const_pair:
+                            const_pair.append(c2)
+                        if const_pair:
+                            r_num = math.nan
+                            pair_status = "not_computable"
+                            pair_reason = "constant_variable"
+                        else:
+                            num = sum((a - mx) * (b - my) for a, b in pairs)
+                            r_num = max(-1.0, min(1.0, num / math.sqrt(sxx * syy)))
+                            pair_status = "computed"
+                            pair_reason = "ok"
+                    row_c.append(r_num)
+                    reason_mat[-1].append(pair_reason)
                     if idx_j > idx_i:
-                        pair_rows.append({"var1": c1, "var2": c2, "pearson_r": round(row_c[-1], 4) if math.isfinite(row_c[-1]) else None, "pair_n": len(pairs)})
+                        r_out = round(r_num, 4) if math.isfinite(r_num) else None
+                        pair_rows.append({
+                            "var1": c1, "var2": c2, "r": r_out, "pearson_r": r_out,
+                            "pair_n": pair_n, "n": pair_n, "total_rows": len(rows),
+                            "missing_pairs": len(rows) - pair_n,
+                            "status": pair_status, "reason": pair_reason,
+                            "constant_columns": const_pair,
+                        })
                 mat.append(row_c)
-            meta.update(columns=num_cols, pair_counts=counts, correlations=[[round(v, 6) if math.isfinite(v) else None for v in a] for a in mat], plot_data=pair_rows)
+            meta.update(
+                columns=num_cols,
+                pair_counts=counts,
+                correlations=[[round(v, 6) if math.isfinite(v) else None for v in a] for a in mat],
+                plot_data=pair_rows,
+                pairwise_n_ledger={
+                    "columns": num_cols,
+                    "total_rows": len(rows),
+                    "column_valid_n": col_valid_n,
+                    "constant_columns": [c for c in num_cols if col_const[c]],
+                    "pair_counts_matrix": counts,
+                    "reason_matrix": reason_mat,
+                    "pairs": pair_rows,
+                    "insufficient_n_pairs": [p for p in pair_rows if p["reason"] == "insufficient_n"],
+                    "constant_variable_pairs": [p for p in pair_rows if p["reason"] == "constant_variable"],
+                },
+            )
             cmap = plt.get_cmap("cividis")
             cmap = cmap.with_extremes(bad="#E2E8F0") if hasattr(cmap, "with_extremes") else cmap
             im = ax.imshow(mat, cmap=cmap, vmin=-1, vmax=1, aspect="equal")
             for i, a in enumerate(mat):
                 for j, v in enumerate(a):
-                    label = f"{v:.2f}" if math.isfinite(v) else "NA"
-                    t_col = _best_cell_text_color(cmap(max(0.0, min(1.0, (v + 1.0) / 2.0)))) if math.isfinite(v) else "#334155"
+                    rsn = reason_mat[i][j]
+                    if math.isfinite(v):
+                        label = f"{v:.2f}"
+                        t_col = _best_cell_text_color(cmap(max(0.0, min(1.0, (v + 1.0) / 2.0))))
+                    elif rsn == "constant_variable":
+                        label = "const"
+                        t_col = "#334155"
+                    else:
+                        label = "NA(n<3)"
+                        t_col = "#334155"
                     ax.text(j, i, label + "\n" + f"n={counts[i][j]}", ha="center", va="center", fontsize=f_sz, linespacing=1.05,
                             color=t_col, fontweight="bold" if (i == j or (math.isfinite(v) and abs(v) >= 0.6)) else "normal")
             ax.set_xticks([k - 0.5 for k in range(1, n_v)], minor=True)
@@ -1440,7 +2079,7 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
             ax.set_xticklabels(num_cols, rotation=42, ha="right", fontsize=max(7.0, f_sz + 0.5))
             ax.set_yticks(range(n_v))
             ax.set_yticklabels(num_cols, fontsize=max(7.0, f_sz + 0.5))
-            plotted = sum(any(v is not None for v in row) for row in zip(*values.values()))
+            plotted = sum(any(col_vals_cache[c][idx_r] is not None for c in num_cols) for idx_r in range(len(rows)))
         else:
             vals = [x for x in (_to_float(r.get(xcol or ycol)) for r in rows) if x is not None]
             if vals:
@@ -1449,68 +2088,35 @@ def _render_chart(chart: dict[str, Any], rows: list[dict[str, Any]], output_dir:
                 mu = statistics.fmean(vals)
                 sd = statistics.stdev(vals) if len(vals) > 1 else 0.0
                 ax.axvline(med, color="#D55E00", linestyle="--", linewidth=1.4, label=f"Median={med:.3g}")
-                ax.text(0.97, 0.95, f"n={len(vals)}\nmean={mu:.3g} (SD={sd:.3g})\nmedian={med:.3g}", transform=ax.transAxes,
-                        ha="right", va="top", fontsize=8, bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "edgecolor": "#CBD5E1", "alpha": 0.9})
+                stats_artist = ax.text(0.97, 0.95, f"n={len(vals)}\nmean={mu:.3g} (SD={sd:.3g})\nmedian={med:.3g}", transform=ax.transAxes,
+                                       ha="right", va="top", fontsize=8, bbox={"boxstyle": "round,pad=0.3", "facecolor": "white", "edgecolor": "#CBD5E1", "alpha": 0.9})
                 ax.legend(frameon=False, fontsize=8, loc="upper left")
                 meta["plot_data"] = [{"n": len(vals), "mean": mu, "sd": sd, "median": med, "min": min(vals), "max": max(vals)}]
                 plotted = len(vals)
 
-        if not plotted:raise ValueError("No valid points")
-        meta["source_rows"]=len(rows)
-        import textwrap
-        raw_title = str(chart.get("title") or basename)
-        wrapped_title = "\n".join(textwrap.wrap(raw_title, width=64, break_on_hyphens=False)) if len(raw_title) > 68 else raw_title
-        top_leg = bool(meta.pop("_top_legend", False))
-        ax.set_title(wrapped_title, fontsize=11, fontweight="bold", pad=28 if top_leg else 10)
-        ax.set_xlabel(str(chart.get("x_label") or xcol), fontsize=9.5)
-        ax.set_ylabel(str(chart.get("y_label") or ycol), fontsize=9.5)
-        if ctype!="heatmap_corr":ax.grid(axis="y",linestyle="--",alpha=0.25)
-        if ctype in ("bar_with_error","box","violin"):
-            ticks=[t for t in ax.get_xticklabels() if t.get_text()]
-            fig.set_figwidth(max(6.8,min(20.0,len(ticks)*0.85)))
-            positions=ax.get_xticks()
-            original=[t.get_text() for t in ticks]
-            def wrap(t):
-                name,sep,count=t.rpartition("\n")
-                lines=textwrap.wrap(name,width=13,break_long_words=False,break_on_hyphens=False,
-                                    replace_whitespace=False,drop_whitespace=True)
-                return "\n".join(lines)+sep+count if len(lines)<=3 else t
-            for angle,wrapped,fs_tick in ((0,False,8.5),(0,True,8.5),(30,False,8.5),(55,False,8.2),(90,False,8.0),(90,True,7.2),(90,False,6.6),(90,False,6.2)):
-                ax.set_xticks(positions)
-                ticks=ax.set_xticklabels([wrap(t) for t in original] if wrapped else original,fontsize=fs_tick)
-                for label in ticks:
-                    label.set_rotation(angle)
-                    label.set_ha("right" if angle and angle!=90 else "center")
-                    label.set_rotation_mode("default")
-                    label.set_va("top")
-                fig.tight_layout()
-                fig.canvas.draw()
-                rects=[t.get_window_extent(fig.canvas.get_renderer()) for t in ticks]
-                if (all(fig.bbox.contains(*xy) for r in rects for xy in r.get_points())
-                    and all(r.y1<ax.bbox.y0 for r in rects) and ax.bbox.height>fig.bbox.height*.32
-                    and not any(r.expanded(1.02,1).overlaps(q) for j,r in enumerate(rects) for q in rects[:j])):
-                    meta["tick_layout"]={"angle":angle,"wrapped":wrapped,"fontsize":fs_tick,"checked":len(ticks),"overlap":False,"clearance_px":round(float(min(ax.bbox.y0-r.y1 for r in rects)),2)}
-                    break
-            else:raise ValueError("Category labels overlap or extend outside canvas. Split the panel or use approved shorter labels.")
-        else:fig.tight_layout()
+        if not plotted:
+            raise ValueError("No valid points")
+        meta["source_rows"] = len(rows)
+        layout_info = _apply_measured_layout(fig, ax, chart, ctype, basename, meta, stats_artist=stats_artist)
         import warnings
         with warnings.catch_warnings():
-            warnings.filterwarnings("error",message="Glyph .*missing.*")
+            warnings.filterwarnings("error", message="Glyph .*missing.*")
             fig.canvas.draw()
-        fig.savefig(str(svg_p), format="svg", bbox_inches="tight", pad_inches=0.12)
-        fig.savefig(str(pdf_p), format="pdf", bbox_inches="tight", pad_inches=0.12)
-        fig.savefig(str(png_p), format="png", dpi=300, bbox_inches="tight", pad_inches=0.12)
+        fig.savefig(str(svg_p), format="svg", bbox_inches="tight", pad_inches=0.14)
+        fig.savefig(str(pdf_p), format="pdf", bbox_inches="tight", pad_inches=0.14)
+        fig.savefig(str(png_p), format="png", dpi=300, bbox_inches="tight", pad_inches=0.14)
+        meta["layout_audit"] = _audit_rendered_figure(fig, ax, png_p, svg_p, layout_info)
         plt.close(fig)
-        return {**meta,"exported": [svg_p.name, pdf_p.name, png_p.name], "plotted_points": plotted, "backend": "matplotlib"}
+        return {**meta, "exported": [svg_p.name, pdf_p.name, png_p.name], "plotted_points": plotted, "backend": "matplotlib"}
     except Exception as exc:
-        if fig is not None:plt.close(fig)
-
-        return {"exported":[],"plotted_points":0,"backend":"failed","error":str(exc)}
+        if fig is not None:
+            plt.close(fig)
+        return {"exported": [], "plotted_points": 0, "backend": "failed", "error": str(exc)}
 
 
 def _emit_verify_data_viz_py(output_dir: pathlib.Path) -> None:
     script = '''#!/usr/bin/env python3
-"""Independent verification CLI for publication-grade research data visualizations (v4.1.1).
+"""Independent verification CLI for publication-grade research data visualizations (v5.0.0).
 
 Usage:
   python3 verify_data_viz.py [--output-dir .] [--input-dir /input] [--report path.json]
@@ -1625,7 +2231,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         ctype = str(ch.get("chart_type") or "").strip().lower()
         srel = str(ch.get("source_rel") or "").strip()
         tname = str(ch.get("table_name") or "").strip()
-        edef = str(ch.get("error_bar_definition") or "none").strip().lower()
+        edef = _resolve_error_mode(ch)
 
         if ctype not in VALID_CHART_TYPES:
             chart_issues += 1
@@ -1680,11 +2286,16 @@ def cmd_build(args: argparse.Namespace) -> int:
             gs = res["group_stats"]
             stat_cap += f" | *Omnibus*: Kruskal-Wallis H={gs['h_stat']} (df={gs['df']}, p={gs['p_value']:.3g})"
         if res.get("trendlines"):
-            stat_cap += _trend_caption(res["trendlines"])
+            t0 = res["trendlines"][0]
+            stat_cap += f" | *Trendline*: r={t0.get('pearson_r')}, rho={t0.get('spearman_rho')}, R^2={t0.get('r2')}, p={t0.get('p_value'):.3g}"
         is_cjk_cap = bool(re.search(r"[\u3400-\u9fff]", f"{ch.get('title', '')}{ch.get('figure_caption', '')}"))
-        gap_cap = _format_gap_caption(res, is_cjk=is_cjk_cap)
+        extra_caps = [
+            _format_gap_caption(res, is_cjk=is_cjk_cap),
+            _format_error_caption(res, is_cjk=is_cjk_cap),
+            _format_corr_caption(res, is_cjk=is_cjk_cap),
+        ]
         base_cap = str(ch.get("figure_caption") or "").strip()
-        full_cap = f"{base_cap} {gap_cap}".strip() if gap_cap else base_cap
+        full_cap = " ".join([p for p in [base_cap] + extra_caps if p]).strip()
         units_txt = str(ch.get("units_note") or "").strip() or ", ".join(filter(None, [str(ch.get("x_label") or "").strip(), str(ch.get("y_label") or "").strip()])) or "as labeled"
         caption_lines.extend([
             f"## {chid}: {ch.get('title', '')}",
@@ -1704,6 +2315,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         for pd_item in (er.get("plot_data") or []):
             if isinstance(pd_item, dict):
                 fd_rows.append({"chart_id": ca.get("chart_id", ""), "chart_type": ca.get("chart_type", ""), "detail_kind": pd_kind, "summary_json": json.dumps(_sanitize_json_finite(pd_item), ensure_ascii=False)})
+        for eb_item in (er.get("error_bar_ledger") or []):
+            if isinstance(eb_item, dict):
+                fd_rows.append({"chart_id": ca.get("chart_id", ""), "chart_type": ca.get("chart_type", ""), "detail_kind": "error_bar", "summary_json": json.dumps(_sanitize_json_finite(eb_item), ensure_ascii=False)})
         for ec_item in (er.get("empty_cells") or []):
             if isinstance(ec_item, dict):
                 fd_rows.append({"chart_id": ca.get("chart_id", ""), "chart_type": ca.get("chart_type", ""), "detail_kind": "empty_cell", "summary_json": json.dumps(_sanitize_json_finite(ec_item), ensure_ascii=False)})
@@ -1711,6 +2325,8 @@ def cmd_build(args: argparse.Namespace) -> int:
             fd_rows.append({"chart_id": ca.get("chart_id", ""), "chart_type": ca.get("chart_type", ""), "detail_kind": "trendline", "summary_json": json.dumps(_sanitize_json_finite(tr_item), ensure_ascii=False)})
         if er.get("group_stats"):
             fd_rows.append({"chart_id": ca.get("chart_id", ""), "chart_type": ca.get("chart_type", ""), "detail_kind": "group_stats", "summary_json": json.dumps(_sanitize_json_finite(er["group_stats"]), ensure_ascii=False)})
+        if er.get("layout_audit"):
+            fd_rows.append({"chart_id": ca.get("chart_id", ""), "chart_type": ca.get("chart_type", ""), "detail_kind": "layout_audit", "summary_json": json.dumps(_sanitize_json_finite(er["layout_audit"]), ensure_ascii=False)})
     fbuf = io.StringIO()
     fw = csv.DictWriter(fbuf, fieldnames=["chart_id", "chart_type", "detail_kind", "summary_json"])
     fw.writeheader()
@@ -1792,9 +2408,31 @@ def cmd_build(args: argparse.Namespace) -> int:
     if missing_unr:
         warnings.append(f"[exceptions] unreadable file(s) omitted from exceptions[]: {missing_unr}")
 
+    layout_per_chart: list[dict[str, Any]] = []
+    layout_issues = 0
+    for ca in chart_audits:
+        la = (ca.get("export_result") or {}).get("layout_audit")
+        if isinstance(la, dict):
+            layout_per_chart.append({"chart_id": ca.get("chart_id", ""), **la})
+            if not la.get("passed", True):
+                layout_issues += 1
+                warnings.append(
+                    f"[layout:{ca.get('chart_id', '')}] off_canvas_ink={la.get('off_canvas_ink_pixels', 0)}, "
+                    f"collisions={la.get('label_collisions', 0)}, svg_valid={la.get('svg_valid')}"
+                )
+    layout_summary = {
+        "charts_audited": len(layout_per_chart),
+        "all_passed": layout_issues == 0,
+        "total_off_canvas_ink_pixels": sum(int(x.get("off_canvas_ink_pixels") or 0) for x in layout_per_chart),
+        "total_border_ink_pixels": sum(int(x.get("border_ink_pixels") or 0) for x in layout_per_chart),
+        "total_label_collisions": sum(int(x.get("label_collisions") or 0) for x in layout_per_chart),
+        "per_chart": layout_per_chart,
+    }
+
     checks["chart_selection_and_rendering"] = "PASS" if chart_issues == 0 else "WARN"
     checks["source_data_rowcount_reconciliation"] = "PASS" if prov_issues == 0 else "WARN"
     checks["encoding_baseline_and_accessibility"] = "PASS" if encoding_issues == 0 else "WARN"
+    checks["measured_layout_and_zero_clipping"] = "PASS" if layout_issues == 0 else "WARN"
     checks["no_relabel_or_approval_overclaim"] = "PASS" if not overclaims else "WARN"
     checks["unreadable_quarantine_honesty"] = "PASS" if not missing_unr else "WARN"
 
@@ -1810,6 +2448,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         "cleaning_rules": list(spec.get("cleaning_rules") or []),
         "exported_figures": exported_files,
         "asset_sha256": {rel: sha256_file(output_dir / rel) for rel in exported_files if (output_dir / rel).is_file()},
+        "layout_audit": layout_summary,
         "chart_audits": chart_audits,
     }))
     write_json_lf(output_dir / "operations-log.json", {
@@ -1887,6 +2526,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         "charts": chart_audits,
         "statistical_annotations": stat_annotations,
         "accessibility": acc_audit,
+        "layout_audit": layout_summary,
         "exported_figures": exported_files,
         "asset_sha256": {rel: sha256_file(output_dir / rel) for rel in exported_files if (output_dir / rel).is_file()},
         "sources": [{"source_id": r["source_rel"], "sha256": r["sha256"]} for r in indexed_inv],
@@ -1937,6 +2577,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         "checks": checks,
         "charts_rendered": rendered_charts,
         "exported_figures_count": len(exported_files),
+        "layout_audit": layout_summary,
         "warnings": warnings,
         "artifacts": artifacts,
     }

@@ -1,6 +1,17 @@
 #!/usr/bin/env python3
-"""Shared JSON, checkpoint and delivery checks for this standalone skill.
-Includes the local helpers needed to validate inputs and the output contract."""
+"""Reusable zero-dependency Bohrium Harbor runtime guardrails (Python 3.9+).
+
+Provides:
+  - try_import_pymupdf(): silent pymupdf/fitz fallback with stdout redirected to stderr
+  - read_json_strict(): rejects duplicate JSON keys, NaN, and Infinity
+  - write_json_lf(): deterministic UTF-8 LF JSON writer (forbids NaN/Infinity)
+  - json_equal(): type-strict JSON equality (True != 1, False != 0)
+  - write_early_checkpoint() / clear_checkpoint_marker(): honest partial checkpoint + .checkpoint_sha guard
+  - parse_status_enum() / adapt_result_to_contract() / validate_harness_contract()
+  - snap_quote_5level(): 5-level lossless quote grounding with double numeric boundary guard
+  - extract_numeric_tokens() / check_literal_numbers_preserved()
+  - safe_eval_arithmetic(): AST-whitelisted safe evaluator (bounded power, forbids eval())
+"""
 
 from __future__ import annotations
 

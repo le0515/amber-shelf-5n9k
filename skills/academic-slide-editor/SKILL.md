@@ -1,94 +1,51 @@
 ---
 name: academic-slide-editor
-description: Targeted in-place academic PPTX editor with rich-text run & dynamic-field preservation, paragraph condensation, native table-cell & embedded chart-workbook synchronization, aspect-fit image replacement, untouched-slide XML hash guard, backup preservation, before/after visual diff & PyMuPDF post-render PDF geometry audit, plus clean from_template slide creation/appending.
+description: Targeted in-place academic PPTX editor with rich-text run & dynamic-field preservation, flexible title/bullet/paragraph updates, table-cell & surgical category chart point/workbook sync, opt-in single-label collision nudge, aspect-fit image replacement, untouched-slide XML guard, non-blocking before/after PDF pixel-diff & occluded-edit detection, PyMuPDF PDF geometry audit, plus clean from_template creation.
 license: MIT
 metadata:
-  version: "4.1.1"
+  version: "5.0.0"
   compatibility: "Python 3.9+ with python-pptx, Pillow (optional PyMuPDF / LibreOffice)"
 ---
 
-# 学术 PPT 编辑
+# 学术演示稿精准修订引擎（Academic Slide Editor v5.0）
 
-预算为 64 次请求、900 秒，每次最多 16,384 tokens。字段详见 [领域规则](./references/domain-rules.md)。
+> 预算护栏：**64 请求 / 900 秒 / 16,384 tokens**。两命令闭环：**原稿盘点 (`init`) → 编写局部修订规格 (`deck-spec.json`) → 原位构建、像素差分与几何验收 (`build`)**；完整 JSON 样例见 [assets/deck-spec-template.json](./assets/deck-spec-template.json)，字段字典见 [references/domain-rules.md](./references/domain-rules.md)。
 
-## 1. 定位要改的页和对象
+## 核心原则
+1. **原位精准修订 + 未改页零漂移**：定点更新原对象（保留字体、加粗、上下标、超链接、动态页码域与手动换行）；未列入 `slides[]` 的页面保持 XML/图片/图表 SHA-256 与讲稿 100% 不变，并自动保存 `starting_deck_backup.pptx`。
+2. **绝不因软告警丢弃修订**：有效修订忠实落盘，弱锚点、超轴限值与像素/遮挡提示仅记入 `warnings[]`（`anchor_status: "unverified_warning"`），绝不将有效成稿降级为 `partial`。
+3. **保存后二次回读验真**：重新打开成稿校验未改页 XML 哈希、已改对象（`reopened_match`）、图表 `<c:numCache>` 与内嵌 `.xlsx` 双向一致（`workbook_verified`）及未改部件零漂移。
+4. **双模式与弹性修订**：支持修订/追加已有稿（`mode: "edit_existing"` + `action: "append"`）及套模板新建（`mode: "from_template"`）；既支持页级 `title` / `bullets[]`（自动定位正文框并支持增删条数保留原样式），也支持按整数 `shape_id` 的外科级 `patches[]`。
+
+## 第 1 步：盘点原稿与对象编号（`init`）
 
 ```bash
 S=/skills/weekly-skill/scripts/ppt_engine.py
 python3 -B "$S" init --case /input/case.json --input /input --work /app/work --output /app/output
-test -f /app/work/deck-spec.json || cp /app/work/deck-spec.starter.json /app/work/deck-spec.json
+cp /app/work/deck-spec.starter.json /app/work/deck-spec.json
 ```
 
-阅读 `/app/work/corpus-digest.md` 中的工单及 `pptx-inventory.json`。记录 `objects[].id` 对应的整数 `shape_id`、表格 `cells` 和图表 `labels`、`series`。同一数值可能出现在标题、正文、表格、图表和讲稿中，逐处比对修订要求。
+仅首次复制草稿。阅读 `/app/work/corpus-digest.md` 与 `/app/work/pptx-inventory.json`，核对整数 `shape_id`、表格 0 起算 `cells` 坐标与原生图表 `labels`/`series`，交叉检查同一数值是否在标题、表格、图表与讲稿中同步联动。
 
-## 2. 编写 `deck-spec.json`
+## 第 2 步：编写 `deck-spec.json`
+- **模式 A（`mode: "edit_existing"`，`starting_deck_rel` 填原稿）**：`slides[]` 仅列待修改或追加页（页码从 1 起），每页写 `slide_number`、`edit_reason`、`source_anchors[]` 及下列任一修订方式：
+  - **高阶页级修订**：直接写 `title`（自动适配原生标题或顶层自由标题框）、`bullets[]`（自动定位主正文框，支持等长/精简/增补条数并保留字号与样式）、`speaker_notes`（省略则默认保留原讲稿）；
+  - **外科级 `patches[]`（按 `shape_id` 定点改）**：
+    - `replace_text`（默认）：跨 run 替换 `old -> new`，保留局部粗体/超链接/动态域；
+    - `replace_paragraphs`：传完整 `old` 与 `\n` 分行 `new` 原位精简多段；
+    - `replace_cell`：按 0 起算 `cell: [r, c]` 修改表格单元格；
+    - `replace_image`：原框等比居中换图（裁切图显式加 `"reset_crop": true`）；
+    - `update_chart_point`：柱/条/折线图单点更新（`series`, `category`, `old`, `new`），拦截重复分类并同步 `<c:numCache>` 与内嵌 `.xlsx`（整表重刷仍可用页级 `chart` + `source_rel`）；
+    - `nudge_chart_label`（可选 opt-in）：仅对单点写 `<c:dLbl>` 位移（`position`/`dx`/`dy`），不动工作簿与其余页。
+  - **末尾补页**：设 `"action": "append"` 并连续编号；**无原稿新建**：设 `mode: "from_template"` + `template_rel`。
 
-### 修改原稿或末尾补页
-
-`mode` 设为 `edit_existing`。`starting_deck_rel` 相对 `/input/`，`slides` 只列改动页，页码从 1 起。`slide_count_target` 是成稿总页数。见[完整模板](./assets/deck-spec-template.json)。
-
-```json
-{
-  "case_id": "EDIT_01",
-  "mode": "edit_existing",
-  "starting_deck_rel": "starting.pptx",
-  "output_pptx_name": "revised_deck.pptx",
-  "slide_count_target": 3,
-  "slides": [
-    {
-      "slide_number": 1,
-      "edit_reason": "同步复核后的基线回收率并替换高清原图",
-      "patches": [
-        {"shape_id": 3, "old": "91.2%", "new": "93.6%"},
-        {"shape_id": 5, "operation": "replace_image", "image_rel": "revision.png"}
-      ],
-      "source_anchors": [
-        {"source_rel": "source.md", "locator": "Update", "quote": "Recovery 93.6% at baseline."}
-      ]
-    },
-    {
-      "slide_number": 2,
-      "edit_reason": "同步更新第 2 页表格与柱状图产率数据",
-      "patches": [
-        {"shape_id": 4, "operation": "replace_cell", "cell": [2, 1], "old": "83%", "new": "85%"}
-      ],
-      "chart": {
-        "shape_id": 6,
-        "expected_labels": ["A", "B"],
-        "source_rel": "chart.csv",
-        "category": "Method",
-        "series": ["Rate"]
-      }
-    }
-  ],
-  "contract_fields": {}
-}
-```
-
-优先在原对象上改动，保留字体、粗体、上下标、超链接、动态域和手动换行。同一文本框或单元格支持多条补丁，按数组顺序执行，每条 `old` 按前次修改后的内容填写。为修订提供 `source_anchors`。无法逐字验证时，保留合法修订并检查 `warnings` 与 `claim-source-map.json` 的 `unverified_warning`。
-
-| 操作 | 字段和限制 |
-|---|---|
-| `replace_text` | `patches` 默认操作。用能唯一定位的完整短语或数值作 `old`，`new` 不跨段落、动态域或手动换行。 |
-| `replace_paragraphs` | `old` 为整框原文，`new` 用 `段1\n段2` 表示保留的段落。按原层级缩减，不能增加段数。 |
-| `replace_cell` | `cell` 为从 0 开始的行列号，合并格选左上角。 |
-| `replace_image` | `image_rel` 指向新图，在原框内等比居中。原图有裁剪时先确认需要重置，再加 `"reset_crop": true`。 |
-| 页级 `chart` | 按示例填写对象、原分类和数据列，同步图表缓存及内嵌工作簿。要求变更轴或分类时使用 `allow_axis_change` 或 `allow_category_change`。 |
-| `action` 设为 `append` | 从原稿页数加 1 连续编号，填 `layout_index`、`title`、`bullets`、`speaker_notes`。原稿页省略 `speaker_notes` 则保留讲稿。 |
-
-### 用材料和模板新建
-
-设 `"mode": "from_template"` 和 `template_rel`，省略 `starting_deck_rel`。逐页填写 `slide_number`、`layout_index`、`narrative_role`、`title`、`bullets`、`speaker_notes`、`source_anchors`，按需选用 `table`、`chart`、`image_rel` 或 `pdf_crop`。
-
-## 3. 构建并回读
+## 第 3 步：构建、像素差分与几何验收（`build`）
 
 ```bash
-S=/skills/weekly-skill/scripts/ppt_engine.py
-python3 -B "$S" build --spec /app/work/deck-spec.json --index /app/work/material-index.json \
-  --case /input/case.json --input /input --work /app/work --output /app/output
+python3 -B "$S" build --spec /app/work/deck-spec.json --index /app/work/material-index.json   --case /input/case.json --input /input --work /app/work --output /app/output
 python3 -B /app/output/verify_pptx_deck.py /app/output /input
 ```
 
-1. 修订原稿时检查 `starting_deck_backup.pptx`、`slide-diff-report.md` 和 `slide-diff-ledger.json`。确认未改页 XML、图片、图表哈希及讲稿未变。已改对象应有 `reopened_match: true`，图表还需 `workbook_verified: true`。连续修改时逐步核对中间值，末次结果以重开文件为准。
-2. 若有 LibreOffice 与 PyMuPDF，查看 `/app/work/before_after_diff.png`、`/app/output/deck_contact_sheet.png` 和 `page-audit.json` 的 `pdf_geometry`、`pdf_geometry_summary`。核对字体、图例、裁切、重叠和未改页偏移。几何告警供复查。
-3. 按 `task.md` 与 `output_contract` 核对 PPTX 和要求的 PDF 名称、`result.json` 必需字段、修订摘要及 `contract_fields`。检查 `validation.json` 和 `VERIFY PASS`，确认有效成稿的 `status` 为 `completed`。
+1. **修订台账**：核查 `slide-diff-report.md`、`slide-diff-ledger.json`（全部 `reopened_match: true`、`workbook_verified: true`）与 `starting_deck_backup.pptx`。
+2. **非阻断前后像素差分与 PDF 几何审计**：具备 LibreOffice 与 PyMuPDF 时输出 `/app/work/before_after_diff.png`、`/app/output/deck_contact_sheet.png`、`page-audit.json["render_diff_audit"]`（核验未改页 0 像素变化并检测被遮挡隐形替换）与 `pdf_geometry_summary`（仅写 `warnings[]`，绝不阻断交付）。
+3. 核对 `output_contract` 命名、`result.json["status"] == "completed"` 与 `verify_pptx_deck.py` 返回 `VERIFY PASS`（最小环境可加 `--no-preview`）。

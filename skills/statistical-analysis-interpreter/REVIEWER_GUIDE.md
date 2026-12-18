@@ -1,4 +1,4 @@
-# 科研统计分析与结果解读复核指南
+# 科研统计分析与结果解读复核指南（v5.0.0）
 
 在技能根目录执行下列命令。它会新建示例目录、生成交付物并运行校验。
 
@@ -26,4 +26,4 @@ python3 -B examples/run_demo.py ../review-02
 
 ## 边界复核
 
-打乱记录后比较分组区间。把第二份数据的一个读数改动 0.25，检查 `validation.json` 中的 `unconfirmed_snapshots`，再核对左右各一条差异。
+打乱记录后比较分组区间。把第二份数据的一个读数改动 0.25，检查 `validation.json` 中的 `unconfirmed_snapshots`，再核对左右各一条差异。对 2×2 二分类表交换 `group_a`/`group_b`，核对 Newcombe-Wilson 风险差与 95% CI 精确反号而双侧 Fisher $p$ 不变；对配对数据加入平局检查 `n_nonzero` 与 Clopper-Pearson CI；对数值加上 $10^{11}$–$4\times 10^{15}$ 常数偏移核对 Welch $t$/配对 $t$/置换检验不变性及留一敏感性报告。

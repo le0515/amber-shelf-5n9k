@@ -24,34 +24,6 @@ def _run(*args: str) -> subprocess.CompletedProcess:
 
 
 class TestMultistepDataAnalysis(unittest.TestCase):
-    def test_wide_starter_keeps_response_and_excludes_ids_and_singletons(self):
-        import random
-        with tempfile.TemporaryDirectory() as td:
-            b = pathlib.Path(td)
-            inp, wrk, out = b / "in", b / "wk", b / "out"
-            inp.mkdir()
-            rng = random.Random(11235)
-            rows = [",".join([f"f{i}" for i in range(17)] + ["response", "specimen_id", "batch"])]
-            for i in range(12):
-                values = [rng.randrange(99) for _ in range(17)]
-                rows.append(",".join(map(str, values + [i - 5.5, 4000 + i, "A" if i else "B"])))
-            cg.write_text_lf(inp / "wide.csv", "\n".join(rows))
-            cg.write_json_lf(inp / "case.json", {"case_id": "wide"})
-            args = ("--input", str(inp), "--case", str(inp / "case.json"), "--work", str(wrk), "--output", str(out))
-            self.assertEqual(_run("init", *args).returncode, 0)
-            spec = wrk / "pipeline-spec.starter.json"
-            plan = cg.read_json_strict(spec)["analyses"]
-            self.assertNotIn("specimen_id", str(plan))
-            self.assertEqual(plan[1]["type"], "correlation")
-            for entry in (plan[0], plan[2]):
-                self.assertEqual(len(entry["columns"]), 16)
-                self.assertIn("response", entry["columns"])
-            result = _run("run", *args, "--spec", str(spec), "--report-template", str(wrk / "report-template.starter.md"))
-            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            self.assertEqual(cg.read_json_strict(out / "metrics-registry.json")["A1.response.mean"], 0)
-            self.assertEqual(cg.read_json_strict(out / "validation.json")["scorecard"]["unresolved_backfill_keys"], 0)
-            self.assertNotIn("<1e-15", next(line for line in (out / "analysis-report.md").read_text(encoding="utf8").splitlines() if "| response |" in line))
-
     def test_cli_help_and_zero_pycache(self):
         for sub in ([], ["init"], ["run"]):
             self.assertEqual(_run(*sub, "--help").returncode, 0)

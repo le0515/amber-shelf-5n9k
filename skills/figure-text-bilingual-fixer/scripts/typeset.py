@@ -191,6 +191,22 @@ def _font_cmap(font_path: str, font_index: int = 0, cache: dict[Any, Any] | None
         return None
 
 
+def _apply_single_font_symbol_fallback(text: str, cmap: set[int]) -> tuple[str, list[dict[str, str]]]:
+    """Fallback missing U+2212 minus or micro sign within the SAME single font when cmap proves absence (never cross-font)."""
+    fallbacks: list[dict[str, str]] = []
+    out = text
+    candidates = [
+        ("\u2212", "-", "single_font_cmap_missing_u2212"),
+        ("\u00b5", "\u03bc", "single_font_cmap_missing_u00b5"),
+        ("\u03bc", "\u00b5", "single_font_cmap_missing_u03bc"),
+    ]
+    for src_ch, dst_ch, reason in candidates:
+        if src_ch in out and ord(src_ch) not in cmap and ord(dst_ch) in cmap:
+            out = out.replace(src_ch, dst_ch)
+            fallbacks.append({"from": src_ch, "to": dst_ch, "reason": reason})
+    return out, fallbacks
+
+
 def _pick_covering_font(
     text: str,
     rules: dict[str, Any] | None = None,
@@ -264,30 +280,8 @@ def _sample_border_hex(im) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
-def bbox_1000_to_px(bbox_1000: list[int | float], w: int, h: int) -> list[int]:
-    """Convert normalized [x1, y1, x2, y2] in 0..1000 space to clamped integer pixel coordinates."""
-    if len(bbox_1000) != 4:
-        raise ValueError(f"invalid bbox_1000: {bbox_1000}")
-    x1 = max(0, min(w - 1, int(round(float(bbox_1000[0]) * w / 1000.0))))
-    y1 = max(0, min(h - 1, int(round(float(bbox_1000[1]) * h / 1000.0))))
-    x2 = max(x1 + 1, min(w, int(round(float(bbox_1000[2]) * w / 1000.0))))
-    y2 = max(y1 + 1, min(h, int(round(float(bbox_1000[3]) * h / 1000.0))))
-    return [x1, y1, x2, y2]
-
-
-def px_to_bbox_1000(box: list[int | float], w: int, h: int) -> list[int]:
-    """Convert pixel [x1, y1, x2, y2] to normalized 0..1000 coordinates."""
-    if len(box) != 4 or w <= 0 or h <= 0:
-        return [0, 0, 1000, 1000]
-    x1 = max(0, min(1000, int(round(float(box[0]) * 1000.0 / float(w)))))
-    y1 = max(0, min(1000, int(round(float(box[1]) * 1000.0 / float(h)))))
-    x2 = max(x1 + 1, min(1000, int(round(float(box[2]) * 1000.0 / float(w)))))
-    y2 = max(y1 + 1, min(1000, int(round(float(box[3]) * 1000.0 / float(h)))))
-    return [x1, y1, x2, y2]
-
-
-def render_grid_overlay(source: Path, dest: Path, step: int = 0, norm_step: int = 100) -> dict[str, Any]:
-    """Generate a 0-1000 normalized (+ pixel ref) grid PNG in /app/work (FOR COORDINATE READING ONLY)."""
+def render_grid_overlay(source: Path, dest: Path, step: int = 0) -> dict[str, Any]:
+    """Generate a coordinate-ruler overlay PNG in /app/work so the agent can read exact pixel boxes."""
     Image, _, ImageDraw, _, ImageFont, _, _ = _import_pil()
     with Image.open(source) as raw:
         raw.load()
@@ -298,47 +292,24 @@ def render_grid_overlay(source: Path, dest: Path, step: int = 0, norm_step: int 
     if step <= 0:
         span = max(w, h)
         step = 100 if span <= 1600 else (200 if span <= 3200 else 400)
-    nstep = max(50, min(250, int(norm_step)))
 
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     font = ImageFont.load_default()
-    norm_line = (0, 136, 204, 130)
-    tag_bg = (15, 23, 42, 205)
-    tag_fg = (255, 255, 255, 250)
-    px_bg = (51, 65, 85, 175)
+    line_col = (0, 140, 210, 115)
+    tag_bg = (15, 23, 42, 190)
+    tag_fg = (255, 255, 255, 245)
 
-    # 0-1000 normalized grid lines & top/left pill labels
-    for nv in range(nstep, 1000, nstep):
-        x = int(round(nv * w / 1000.0))
-        y = int(round(nv * h / 1000.0))
-        draw.line([(x, 0), (x, h)], fill=norm_line, width=1)
-        draw.line([(0, y), (w, y)], fill=norm_line, width=1)
-        if x + 34 < w:
-            draw.rectangle([x + 1, 20, x + 32, 34], fill=tag_bg)
-            draw.text((x + 3, 21), str(nv), fill=tag_fg, font=font)
-        if y + 16 < h:
-            draw.rectangle([2, y + 1, 33, y + 15], fill=tag_bg)
-            draw.text((4, y + 2), str(nv), fill=tag_fg, font=font)
-
-    # Subtle pixel ruler ticks along bottom & right edges
     for x in range(0, w, step):
-        if x > 0 and x + 42 < w:
-            draw.rectangle([x + 1, max(0, h - 15), x + 40, h - 1], fill=px_bg)
-            draw.text((x + 3, max(0, h - 14)), f"{x}px", fill=tag_fg, font=font)
+        draw.line([(x, 0), (x, h)], fill=line_col, width=1)
+        label = str(x)
+        draw.rectangle([x + 1, 1, x + 36, 15], fill=tag_bg)
+        draw.text((x + 3, 2), label, fill=tag_fg, font=font)
     for y in range(0, h, step):
-        if y > 24 and y + 15 < h:
-            draw.rectangle([max(0, w - 42), y + 1, w - 1, y + 15], fill=px_bg)
-            draw.text((max(0, w - 40), y + 2), f"{y}px", fill=tag_fg, font=font)
-
-    # Explicit warning banner at top
-    draw.rectangle([0, 0, w - 1, 18], fill=(153, 27, 27, 220))
-    draw.text(
-        (6, 3),
-        f"0-1000 NORMALIZED GRID (COORDINATE READING ONLY - NEVER PASS TO EDIT MODEL) | {w}x{h} px",
-        fill=(255, 255, 255, 255),
-        font=font,
-    )
+        draw.line([(0, y), (w, y)], fill=line_col, width=1)
+        label = str(y)
+        draw.rectangle([1, y + 1, 36, y + 15], fill=tag_bg)
+        draw.text((3, y + 2), label, fill=tag_fg, font=font)
 
     out_im = Image.alpha_composite(base, overlay).convert("RGB")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -353,9 +324,7 @@ def render_grid_overlay(source: Path, dest: Path, step: int = 0, norm_step: int 
         "dpi": dpi_val,
         "border_bg_hex": _sample_border_hex(base),
         "grid_step_px": step,
-        "grid_norm_step": nstep,
         "grid_overlay": str(dest.name),
-        "grid_warning": "For coordinate reading ONLY — NEVER pass grid_overlay.png to the image-editing model.",
     }
 
 
@@ -495,27 +464,6 @@ def layout(draw, font, text: str, width: float) -> str:
     return rendered
 
 
-def resolve_labels(spec: dict[str, Any], default: str = "") -> tuple[str, str, list[dict[str, Any]]]:
-    """Use the same authorized wording and line order for prompts, crops and rendering."""
-    mode = str(spec.get("requested_language_mode") or spec.get("target_language") or default).strip().lower().replace("_", "-")
-    order = mode if mode in ("en-zh", "zh-en") else str(spec.get("bilingual_order") or "").replace("_", "-")
-    if mode in ("en-zh", "zh-en"):
-        mode = "bilingual"
-    labels = [dict(j) for j in (spec.get("labels") or []) if isinstance(j, dict)]
-    for job in labels:
-        if job.get("action") == "delete" or job.get("display_text"):
-            continue
-        zh, en = job.get("target_zh"), job.get("target_en")
-        if mode == "bilingual" and zh and en:
-            first, second = (en, zh) if order == "en-zh" else (zh, en)
-            job.setdefault("expected_text", first)
-            job.setdefault("approved_secondary", first if job["expected_text"] == second else second)
-            job["display_text"] = first if first == second else f"{first}\n{second}"
-        elif mode in ("zh", "en") and job.get("target_" + mode):
-            job.setdefault("expected_text", job["target_" + mode])
-    return mode, order, labels
-
-
 def check_language(job: dict[str, Any], mode: str | None) -> None:
     target = job.get("expected_text", "")
     actual = job.get("display_text", target)
@@ -593,21 +541,44 @@ def draw_patch(patch, job: dict[str, Any], spec: dict[str, Any], fonts: dict[Any
     w, h = patch.width - 2 * pad, patch.height - 2 * pad
     glyphs = "not_checked"
     fallback_used = False
+    symbol_fallbacks: list[dict[str, str]] = []
     cmap = _font_cmap(file, index, fonts)
     if cmap is not None:
         missing = sorted({ch for ch in text if not ch.isspace() and ord(ch) not in cmap})
         if missing:
-            # Try automatic fallback to an installed CJK/scientific font that covers all glyphs
-            alt = _pick_covering_font(text, fonts_cache=fonts)
-            if alt:
-                alt_cmap = _font_cmap(alt[0], alt[1], fonts)
-                if alt_cmap is not None and not [ch for ch in text if not ch.isspace() and ord(ch) not in alt_cmap]:
-                    file, index = alt
+            # First try single-font cmap-proven symbol fallback (U+2212 -> ASCII '-', µ <-> μ) to stay on the chosen font
+            cand_text, cand_fb = _apply_single_font_symbol_fallback(text, cmap)
+            if cand_fb:
+                rem = sorted({ch for ch in cand_text if not ch.isspace() and ord(ch) not in cmap})
+                if not rem:
+                    text = cand_text
+                    symbol_fallbacks = cand_fb
                     missing = []
-                    fallback_used = True
+            if missing:
+                # Try automatic fallback to a single installed CJK/scientific font that covers all glyphs
+                alt = _pick_covering_font(text, fonts_cache=fonts)
+                if alt:
+                    alt_cmap = _font_cmap(alt[0], alt[1], fonts)
+                    if alt_cmap is not None:
+                        alt_missing = sorted({ch for ch in text if not ch.isspace() and ord(ch) not in alt_cmap})
+                        if not alt_missing:
+                            file, index = alt
+                            missing = []
+                            fallback_used = True
+                        else:
+                            alt_text, alt_fb = _apply_single_font_symbol_fallback(text, alt_cmap)
+                            if alt_fb and not [ch for ch in alt_text if not ch.isspace() and ord(ch) not in alt_cmap]:
+                                file, index = alt
+                                text = alt_text
+                                symbol_fallbacks = alt_fb
+                                missing = []
+                                fallback_used = True
         if missing:
             raise ValueError("missing glyphs: " + "".join(missing))
-        glyphs = "cmap_fallback" if fallback_used else "cmap"
+        if symbol_fallbacks:
+            glyphs = "cmap_fallback_symbol" if fallback_used else "cmap_symbol_fallback"
+        else:
+            glyphs = "cmap_fallback" if fallback_used else "cmap"
 
     for size in range(maximum, minimum - 1, -1):
         font = ImageFont.truetype(file, size, index=index)
@@ -686,7 +657,7 @@ def draw_patch(patch, job: dict[str, Any], spec: dict[str, Any], fonts: dict[Any
             if ratio < floor:
                 raise ValueError(f"line {i + 1} low contrast {ratio:.2f} < {floor}; review approved ink or background")
             contrasts.append(round(ratio, 3))
-        return dict(
+        res_patch = dict(
             text=lines,
             contrast_p10_by_line=contrasts,
             min_contrast=floor,
@@ -696,6 +667,9 @@ def draw_patch(patch, job: dict[str, Any], spec: dict[str, Any], fonts: dict[Any
             glyph_check=glyphs,
             local_ink_box=list(diff.getbbox()),
         )
+        if symbol_fallbacks:
+            res_patch["symbol_fallbacks"] = symbol_fallbacks
+        return res_patch
     raise ValueError("text does not fit minimum size; adjust region or explicitly approved breaks")
 
 
@@ -717,8 +691,7 @@ def compose(src: Path, spec: dict[str, Any], dest: Path, clean: Path | None = No
     boxes: list[list[int]] = []
     record: list[dict[str, Any]] = []
     seen: set[str] = set()
-    mode, _, jobs = resolve_labels(spec)
-    for job in jobs:
+    for job in spec["labels"]:
         key = job["label_id"]
         if not key or key in seen:
             raise ValueError("need unique label_id")
@@ -760,7 +733,7 @@ def compose(src: Path, spec: dict[str, Any], dest: Path, clean: Path | None = No
                 replacement = replacement.point([max(0, min(255, v + off)) for off in shifts for v in range(256)])
                 mask = ink.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.GaussianBlur(0.9))
             patch.paste(replacement, (el - x, et - y), mask)
-        check_language(job, mode)
+        check_language(job, spec.get("requested_language_mode"))
         sized = job if job.get("action") == "delete" else fit_limits(job, spec, rules)
         angle = job.get("rotate_degrees", 0)
         if angle in (90, -90, 270):
@@ -1094,13 +1067,16 @@ def feather_composite(
     raw_outside_changed = sum(raw_diff.histogram(outside_roi)[1:])
     raw_outside_mae = round(_mean_abs_error(raw_diff, outside_roi), 4)
 
+    prot_roi = None
     prot_mae_before = 0.0
+    prot_changed_before = 0
     if prot:
         prot_roi = Image.new("L", (w, h), 0)
         pdraw = ImageDraw.Draw(prot_roi)
         for x, y, r, t in prot:
             pdraw.rectangle([x, y, r - 1, t - 1], fill=255)
         prot_mae_before = round(_mean_abs_error(raw_diff, prot_roi), 4)
+        prot_changed_before = sum(raw_diff.histogram(prot_roi)[1:])
 
     # Zero-drift back-composite strictly inside authorized boxes
     canvas = orig.copy()
@@ -1124,12 +1100,28 @@ def feather_composite(
     save_dpi = src_dpi if isinstance(src_dpi, tuple) else None
     canvas.save(dest, **({"dpi": save_dpi} if save_dpi else {}))
 
-    # Post-composite verification
+    # Post-composite verification (including measured protected_boxes drift and per-box metrics)
     final_diff = _max_diff_channel(orig, canvas)
     after_changed = sum(final_diff.histogram()[1:])
     raw_fid = compute_outside_fidelity(orig, ed, use_boxes)
     after_fid = compute_outside_fidelity(orig, canvas, use_boxes)
-    per_box_changed = [sum(final_diff.crop(tuple(b)).histogram()[1:]) for b in use_boxes]
+    prot_mae_after = round(_mean_abs_error(final_diff, prot_roi), 4) if prot_roi is not None else 0.0
+    prot_changed_after = sum(final_diff.histogram(prot_roi)[1:]) if prot_roi is not None else 0
+
+    per_box_changed: list[int] = []
+    per_box_metrics: list[dict[str, Any]] = []
+    for b in use_boxes:
+        sub = final_diff.crop(tuple(b))
+        area = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+        chg = sum(sub.histogram()[1:])
+        per_box_changed.append(chg)
+        per_box_metrics.append({
+            "box": list(b),
+            "area_px": area,
+            "changed_pixels": chg,
+            "changed_pct": round(100.0 * chg / float(area), 2),
+            "mae": round(_mean_abs_error(sub), 4),
+        })
 
     return {
         "mode": "feather_composite",
@@ -1143,21 +1135,33 @@ def feather_composite(
         "feather_px": int(feather_px),
         "tone_match": bool(tone_match),
         "edit_boxes": use_boxes,
+        "protected_boxes": prot,
         "raw_changed_pixels": raw_changed,
         "raw_outside_changed_pixels": raw_outside_changed,
         "raw_outside_mae": raw_outside_mae,
         "raw_outside_ssim": raw_fid["outside_ssim"],
+        "raw_protected_changed_pixels": prot_changed_before,
         "raw_protected_mae": prot_mae_before,
         "after_changed_pixels": after_changed,
         "after_outside_changed_pixels": after_fid["outside_changed_pixels"],
         "after_outside_mae": after_fid["outside_mae"],
         "after_outside_ssim": after_fid["outside_ssim"],
         "after_outside_luma_corr": after_fid["outside_luma_corr"],
-        "after_protected_mae": 0.0,
+        "after_protected_changed_pixels": prot_changed_after,
+        "after_protected_mae": prot_mae_after,
+        "protected_drift": {
+            "count": len(prot),
+            "raw_changed_pixels": prot_changed_before,
+            "raw_mae": prot_mae_before,
+            "after_changed_pixels": prot_changed_after,
+            "after_mae": prot_mae_after,
+            "zero_drift": prot_changed_after == 0 and prot_mae_after == 0.0,
+        },
         "outside_changed_pixels": after_fid["outside_changed_pixels"],
         "mae": after_fid["outside_mae"],
         "ssim": after_fid["outside_ssim"],
         "per_box_changed_pixels": per_box_changed,
+        "per_box_metrics": per_box_metrics,
     }
 
 
@@ -1280,182 +1284,9 @@ def render_audit_sheet(
         "crops_rendered": len(crop_items),
         "zoom_target": 3.0,
         "outside_changed_pixels": fid["outside_changed_pixels"],
-        "outside_changed_pct": fid["outside_changed_pct"],
-        "outside_luma_corr": fid["outside_luma_corr"],
         "outside_mae": fid["outside_mae"],
         "outside_ssim": fid["outside_ssim"],
     }
-
-
-def render_diff_heatmap(
-    source: Path,
-    edited: Path,
-    boxes: list[list[int]] | None,
-    dest_heatmap: Path,
-    protected_boxes: list[list[int]] | None = None,
-) -> dict[str, Any]:
-    """Compute exact non-target diff metrics and emit standalone amplified diff_heatmap.png."""
-    Image, _, ImageDraw, _, ImageFont, _, _ = _import_pil()
-    with Image.open(source) as im_s:
-        im_s.load()
-        orig = im_s.convert("RGB")
-    with Image.open(edited) as im_e:
-        im_e.load()
-        ed_raw_size = list(im_e.size)
-        ed = im_e.convert("RGB")
-    w, h = orig.size
-    ar_src = w / float(max(1, h))
-    ar_ed = ed_raw_size[0] / float(max(1, ed_raw_size[1]))
-    ar_delta = round(abs(ar_src - ar_ed), 5)
-    ed_cmp = ed if ed.size == orig.size else ed.resize((w, h), resample=getattr(Image, "Resampling", Image).LANCZOS)
-
-    use_boxes = list(boxes or [])
-    fid = compute_outside_fidelity(orig, ed_cmp, use_boxes)
-    diff_m = _max_diff_channel(orig, ed_cmp)
-    per_box = [sum(diff_m.crop(tuple(b)).histogram()[1:]) for b in use_boxes]
-
-    prot_mae = None
-    if protected_boxes:
-        prot_roi = Image.new("L", (w, h), 0)
-        pdraw = ImageDraw.Draw(prot_roi)
-        for pb in protected_boxes:
-            pdraw.rectangle([pb[0], pb[1], pb[2] - 1, pb[3] - 1], fill=255)
-        prot_mae = round(_mean_abs_error(diff_m, prot_roi), 4)
-
-    # Build crisp heatmap: dimmed grayscale underlay + magenta outside diff (x6) + cyan inside ROI diff
-    gray = orig.convert("L").point(lambda v: int(v * 0.45))
-    amp = diff_m.point(lambda v: min(255, v * 6))
-    in_roi = Image.new("L", (w, h), 0)
-    rdraw = ImageDraw.Draw(in_roi)
-    for b in use_boxes:
-        rdraw.rectangle([b[0], b[1], b[2] - 1, b[3] - 1], fill=255)
-
-    g_b = gray.tobytes()
-    a_b = amp.tobytes()
-    m_b = in_roi.tobytes()
-    out_buf = bytearray(w * h * 3)
-    for i in range(w * h):
-        gv, av, mv = g_b[i], a_b[i], m_b[i]
-        o = i * 3
-        if av > 12:
-            if mv:
-                # Authorized inside-box edit -> bright cyan
-                out_buf[o] = max(0, gv // 2)
-                out_buf[o + 1] = min(255, gv // 2 + av)
-                out_buf[o + 2] = min(255, gv // 2 + av)
-            else:
-                # Unauthorized outside-box drift -> vivid magenta/red
-                out_buf[o] = min(255, gv // 2 + av)
-                out_buf[o + 1] = max(0, gv // 3)
-                out_buf[o + 2] = min(255, gv // 2 + (av * 3) // 4)
-        else:
-            out_buf[o] = out_buf[o + 1] = out_buf[o + 2] = gv
-
-    heat = Image.frombytes("RGB", (w, h), bytes(out_buf))
-    hd = ImageDraw.Draw(heat)
-    lw = max(1, w // 450)
-    for b in use_boxes:
-        hd.rectangle([b[0], b[1], b[2] - 1, b[3] - 1], outline=(50, 230, 120), width=lw)
-    for pb in (protected_boxes or []):
-        hd.rectangle([pb[0], pb[1], pb[2] - 1, pb[3] - 1], outline=(250, 204, 21), width=lw)
-
-    # Add concise top metrics strip
-    banner_h = 22
-    canvas = Image.new("RGB", (w, h + banner_h), (15, 23, 42))
-    canvas.paste(heat, (0, banner_h))
-    cd = ImageDraw.Draw(canvas)
-    cd.text(
-        (8, 5),
-        f"Diff Heatmap (x6) | outside_pct={fid['outside_changed_pct']:.2f}% | luma_corr={fid['outside_luma_corr']:.4f} | mae={fid['outside_mae']:.3f} | ssim={fid['outside_ssim']:.4f}",
-        fill=(248, 250, 252),
-        font=ImageFont.load_default(),
-    )
-    dest_heatmap.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(dest_heatmap)
-
-    drift_high = bool(
-        fid["outside_changed_pct"] > 3.5
-        or fid["outside_luma_corr"] < 0.96
-        or fid["outside_mae"] > 6.0
-        or ar_delta > 0.02
-    )
-    return {
-        "source_size": [w, h],
-        "edited_size": ed_raw_size,
-        "size_match": ed_raw_size == [w, h],
-        "aspect_ratio_delta": ar_delta,
-        "outside_changed_pixels": fid["outside_changed_pixels"],
-        "outside_changed_pct": fid["outside_changed_pct"],
-        "outside_luma_corr": fid["outside_luma_corr"],
-        "outside_mae": fid["outside_mae"],
-        "outside_ssim": fid["outside_ssim"],
-        "protected_mae": prot_mae,
-        "per_box_changed_pixels": per_box,
-        "non_target_drift_high": drift_high,
-        "diff_heatmap": str(dest_heatmap.name),
-    }
-
-
-def render_label_crops(
-    source: Path,
-    final_img: Path,
-    boxes: list[list[int]],
-    crops_dir: Path,
-    labels: list[dict[str, Any]] | None = None,
-    scale: float = 3.0,
-    pad: int = 18,
-) -> list[dict[str, Any]]:
-    """Render individual 3x zoomed before/after/diff comparison PNGs (<id>_compare.png) for every label."""
-    Image, _, ImageDraw, _, ImageFont, _, _ = _import_pil()
-    with Image.open(source) as im_s:
-        orig = im_s.convert("RGB")
-    with Image.open(final_img) as im_f:
-        fin = im_f.convert("RGB")
-    if fin.size != orig.size:
-        fin = fin.resize(orig.size, resample=getattr(Image, "Resampling", Image).LANCZOS)
-    w, h = orig.size
-    diff_m = _max_diff_channel(orig, fin)
-    amp = diff_m.point(lambda v: min(255, v * 6))
-    diff_rgb = Image.merge("RGB", (amp, amp.point(lambda v: v // 3), Image.new("L", (w, h), 18)))
-
-    crops_dir.mkdir(parents=True, exist_ok=True)
-    resamp = getattr(Image, "Resampling", Image).LANCZOS
-    font = ImageFont.load_default()
-    lbls = labels or []
-    rendered: list[dict[str, Any]] = []
-
-    for idx, b in enumerate(boxes):
-        x0, y0, x1, y1 = b
-        cx0, cy0 = max(0, x0 - pad), max(0, y0 - pad)
-        cx1, cy1 = min(w, x1 + pad), min(h, y1 + pad)
-        co = orig.crop((cx0, cy0, cx1, cy1))
-        cn = fin.crop((cx0, cy0, cx1, cy1))
-        cd = diff_rgb.crop((cx0, cy0, cx1, cy1))
-        cw, ch = co.size
-        z = max(1.0, min(float(scale), 720.0 / float(max(1, cw)), 420.0 / float(max(1, ch))))
-        zw, zh = max(48, int(round(cw * z))), max(32, int(round(ch * z)))
-        co_z = co.resize((zw, zh), resample=resamp)
-        cn_z = cn.resize((zw, zh), resample=resamp)
-        cd_z = cd.resize((zw, zh), resample=resamp)
-
-        lid = str(lbls[idx].get("label_id") or lbls[idx].get("id") or f"L{idx + 1:02d}") if idx < len(lbls) and isinstance(lbls[idx], dict) else f"L{idx + 1:02d}"
-        safe_lid = re.sub(r"[^A-Za-z0-9_.-]+", "_", lid).strip("_") or f"L{idx + 1:02d}"
-        gap, hdr = 10, 24
-        strip = Image.new("RGB", (zw * 3 + gap * 4, zh + hdr + gap), (245, 247, 250))
-        sd = ImageDraw.Draw(strip)
-        sd.text((gap, 5), f"{lid} ({z:.1f}x) | 1. Original", fill=(15, 23, 42), font=font)
-        sd.text((gap * 2 + zw, 5), "2. Edited / Final", fill=(15, 23, 42), font=font)
-        sd.text((gap * 3 + zw * 2, 5), "3. Diff (x6)", fill=(15, 23, 42), font=font)
-        strip.paste(co_z, (gap, hdr))
-        strip.paste(cn_z, (gap * 2 + zw, hdr))
-        strip.paste(cd_z, (gap * 3 + zw * 2, hdr))
-        sd.rectangle([gap, hdr, gap + zw - 1, hdr + zh - 1], outline=(100, 116, 139), width=1)
-        sd.rectangle([gap * 2 + zw, hdr, gap * 2 + zw * 2 - 1, hdr + zh - 1], outline=(16, 185, 129), width=1)
-        sd.rectangle([gap * 3 + zw * 2, hdr, gap * 3 + zw * 3 - 1, hdr + zh - 1], outline=(239, 68, 68), width=1)
-        out_p = crops_dir / f"{safe_lid}_compare.png"
-        strip.save(out_p)
-        rendered.append({"label_id": lid, "file": out_p.name, "zoom": round(z, 2), "box": b})
-    return rendered
 
 
 def main() -> int:
