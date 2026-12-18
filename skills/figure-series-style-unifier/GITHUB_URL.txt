@@ -1,1 +1,1 @@
-https://github.com/<YOUR_GITHUB_USERNAME>/<YOUR_REPO_NAME>/tree/<40_CHAR_COMMIT_SHA>/skills/figure-series-style-unifier
+https://github.com/le0515/bohrium-research-skills/tree/6847d5a1e6e22b1141bbe030ac56188ada509127/skills/figure-series-style-unifier
