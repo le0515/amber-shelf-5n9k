@@ -1,1 +1,1 @@
-REPLACE_WITH_TARGET_ACCOUNT_40_CHAR_COMMIT_URL
+https://github.com/le0515/bohrium-research-skills/tree/033b514106448b3c0eb3334796ffe7f51da7c1de/skills/figure-series-style-unifier
