@@ -1,0 +1,8 @@
+{
+  "template_rel": "target_template.pptx",
+  "starting_deck_rel": "source_deck.pptx",
+  "output_pptx_name": "adapted.pptx",
+  "margin_x_ratio": 0.03,
+  "margin_top_ratio": 0.04,
+  "margin_bottom_ratio": 0.06
+}
