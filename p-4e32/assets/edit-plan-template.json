@@ -1,0 +1,12 @@
+{
+  "mode": "edit_existing",
+  "starting_deck_rel": "deck.pptx",
+  "output_pptx_name": "revised.pptx",
+  "strip_autofit": true,
+  "patches": [
+    {"op": "replace_text", "slide": 2, "old": "12.4%", "new": "14.2%"},
+    {"op": "set_table_cell", "slide": 2, "table_index": 0, "row": 1, "col": 1, "text": "14.2%"},
+    {"op": "update_chart", "slide": 2, "chart_index": 0, "series": [{"series_index": 0, "values": [14.2, 18.6]}]},
+    {"op": "replace_notes", "slide": 2, "old": "12.4%", "new": "14.2%"}
+  ]
+}
