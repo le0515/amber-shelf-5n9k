@@ -1,0 +1,17 @@
+{
+  "palette": {
+    "outline": "#254455",
+    "primary": "#006d72",
+    "secondary": "#ca5b2c",
+    "accent": "#b88024",
+    "text": "#153a46"
+  },
+  "terms": {
+    "Feed": "Input stream",
+    "Waste": "Filtered fraction",
+    "Probe": "Detector"
+  },
+  "font_size": 14,
+  "font_family": "sans-serif",
+  "figures": ["plate-a.svg", "plate-b.svg"]
+}
