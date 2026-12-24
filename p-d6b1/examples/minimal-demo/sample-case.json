@@ -1,0 +1,10 @@
+{
+  "case_id": "DEMO-STAT-01",
+  "task": "Run two-sided Welch t-test comparing arm B minus arm A on eligible non-missing response values.",
+  "output_contract": {
+    "required_files": ["stats.json", "report.md"],
+    "fields": {
+      "stats.json": ["n_A", "n_B", "mean_A", "mean_B", "difference", "t", "df", "p", "cohen_d", "ci_low", "ci_high"]
+    }
+  }
+}

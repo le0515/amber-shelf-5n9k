@@ -1,0 +1,20 @@
+{
+  "file": "study.csv",
+  "sql": null,
+  "group_column": "arm",
+  "target_column": "response",
+  "eligibility_column": "eligible",
+  "group_order": ["A", "B"],
+  "contrast": "B-A",
+  "method": "auto",
+  "alpha": 0.05,
+  "column_roles": {
+    "class": "categorical_coded"
+  },
+  "cleaning": {
+    "duplicate_policy": "retain"
+  },
+  "sentinels": ["-999", "NA"],
+  "derive": [],
+  "analyses": []
+}
